@@ -2,6 +2,7 @@ name: Release client exe
 
 on:
   push:
+    branches: [main]
     tags:
       - "v*"
   workflow_dispatch:
@@ -11,6 +12,7 @@ permissions:
 
 jobs:
   build-and-release:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || (github.ref == 'refs/heads/main' && github.event.before == '0f742abcd6946c1cd9c457e00b90b2d77c933fa3')
     runs-on: windows-latest
 
     steps:
@@ -68,6 +70,12 @@ jobs:
           }
           $asset = $env:ASSET_NAME
 
+          # Publish the tested source commit once. Do not replace a release or tag.
+          if ($env:GITHUB_EVENT_NAME -eq "push" -and $env:GITHUB_REF -eq "refs/heads/main") {
+            if ($tag -ne "v0.8.10") { throw "Unexpected client version" }
+            gh release create v0.8.10 $asset --target 0f742abcd6946c1cd9c457e00b90b2d77c933fa3 --title "asobby client v0.8.10" --notes-file client/RELEASE_NOTES_v0.8.10.md
+            exit $LASTEXITCODE
+          }
           gh release view $tag 2>$null
           if ($LASTEXITCODE -ne 0) {
             gh release create $tag $asset `
