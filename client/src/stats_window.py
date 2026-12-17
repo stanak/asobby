@@ -59,11 +59,36 @@ def _format_set_score(row: dict) -> str:
 
 
 def _result_symbol(row: dict) -> str:
-    if row.get("report_status") in ("pending", "conflict"):
-        return "…" if row["report_status"] == "pending" else "!"
+    # The server's verdict on a report is separate from the observed result.
     if LocalStore.is_draw(row):
-        return "?"
+        return "△"
     return "○" if LocalStore.is_my_win(row) else "×"
+
+
+def _sync_label(row: dict) -> str:
+    status = row.get("report_status")
+    if status == "confirmed":
+        return t("stats.sync.confirmed")
+    if status == "conflict":
+        return t("stats.sync.conflict")
+    if status == "pending":
+        reason = row.get("report_reason")
+        if reason == "awaiting_match":
+            return t("stats.sync.awaiting_match")
+        if reason == "missing_battle_start":
+            return t("stats.sync.missing_battle_start")
+        if reason == "missing_peer_start":
+            return t("stats.sync.missing_peer_start")
+        if reason == "waiting_for_peer":
+            return t("stats.sync.waiting_for_peer")
+        if reason in ("missing_battle_duration", "invalid_battle_duration"):
+            return t("stats.sync.duration")
+        return t("stats.sync.pending")
+    if row.get("pushed") == 0:
+        return t("stats.sync.unsent")
+    if row.get("report_version") == 2:
+        return t("stats.sync.unconfirmed")
+    return "—"
 
 
 def _format_ranked_cell(row: dict) -> str:
@@ -202,8 +227,7 @@ def apply_filter_state(
 
 
 def compute_summary(rows: list[dict], recent_sizes: tuple[int, ...] = (30, 50, 100)) -> MatchSummary:
-    """勝敗サマリと直近 N 戦の勝率を計算する。勝率分母は勝+負。"""
-    rows = [r for r in rows if r.get("report_status") not in ("pending", "conflict")]
+    """個人戦績には未送信・保留・不一致を含める。勝率分母は勝+負。"""
     wins, losses, draws = _count_results(rows)
     sorted_rows = sorted(rows, key=lambda r: r["played_at"], reverse=True)
     recent_rates: dict[int, float] = {}
@@ -248,8 +272,6 @@ def _aggregate_rows(
 ) -> list[AggRow]:
     stats: dict[Any, list[int]] = defaultdict(lambda: [0, 0, 0])
     for row in rows:
-        if row.get("report_status") in ("pending", "conflict"):
-            continue
         key = key_fn(row)
         stats[key][0] += 1
         if LocalStore.is_draw(row):
@@ -595,7 +617,7 @@ def open_stats_window(parent, local_store: LocalStore) -> None:
     history_body = ttk.Frame(history_frame)
     history_body.pack(fill="both", expand=True)
 
-    history_cols = ("played_at", "my_char", "opp_char", "opp_profile", "result", "score", "ranked")
+    history_cols = ("played_at", "my_char", "opp_char", "opp_profile", "result", "score", "ranked", "sync")
     history_tree = ttk.Treeview(
         history_body, columns=history_cols, show="headings", height=12
     )
@@ -606,6 +628,7 @@ def open_stats_window(parent, local_store: LocalStore) -> None:
     history_tree.heading("result", text=t("stats.col.result"))
     history_tree.heading("score", text=t("stats.col.score"))
     history_tree.heading("ranked", text=t("stats.col.ranked"))
+    history_tree.heading("sync", text=t("stats.col.sync"))
     history_tree.column("played_at", width=90, anchor="w")
     history_tree.column("my_char", width=80, anchor="w")
     history_tree.column("opp_char", width=80, anchor="w")
@@ -613,6 +636,7 @@ def open_stats_window(parent, local_store: LocalStore) -> None:
     history_tree.column("result", width=40, anchor="center")
     history_tree.column("score", width=48, anchor="center")
     history_tree.column("ranked", width=50, anchor="center")
+    history_tree.column("sync", width=205, anchor="w")
     history_scroll = ttk.Scrollbar(history_body, orient="vertical", command=history_tree.yview)
     history_tree.configure(yscrollcommand=history_scroll.set)
     history_tree.pack(side="left", fill="both", expand=True)
@@ -741,12 +765,18 @@ def open_stats_window(parent, local_store: LocalStore) -> None:
                     _result_symbol(row),
                     _format_set_score(row),
                     _format_ranked_cell(row),
+                    _sync_label(row),
                 ),
             )
         shown = min(limit, len(history_sorted))
-        history_count_var.set(
-            t("stats.history_count", shown=shown, total=len(history_sorted))
+        counts = t("stats.history_count", shown=shown, total=len(history_sorted))
+        outstanding = sum(
+            r.get("pushed") == 0 or r.get("report_status") in ("pending", "conflict")
+            for r in history_sorted
         )
+        if outstanding:
+            counts += "  " + t("stats.history_included", count=outstanding)
+        history_count_var.set(counts)
         if len(history_sorted) > limit:
             more_btn.state(["!disabled"])
         else:

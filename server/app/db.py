@@ -364,6 +364,10 @@ def is_configured() -> bool:
     return _sessionmaker is not None
 
 
+def supports_match_row_locks() -> bool:
+    return _engine is not None and _engine.dialect.name == "postgresql"
+
+
 def session() -> AsyncSession:
     assert _sessionmaker is not None, "db.init_engine() not called"
     return _sessionmaker()

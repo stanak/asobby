@@ -82,7 +82,12 @@ class LocalStore:
             conn.execute("ALTER TABLE matches ADD COLUMN host_wins INTEGER")
         if "guest_wins" not in columns:
             conn.execute("ALTER TABLE matches ADD COLUMN guest_wins INTEGER")
-        for name, kind in (("battle_id", "TEXT"), ("duration_sec", "REAL"), ("report_version", "INTEGER NOT NULL DEFAULT 1"), ("report_status", "TEXT NOT NULL DEFAULT ''")):
+        for name, kind in (
+            ("battle_id", "TEXT"), ("duration_sec", "REAL"),
+            ("report_version", "INTEGER NOT NULL DEFAULT 1"),
+            ("report_status", "TEXT NOT NULL DEFAULT ''"),
+            ("report_reason", "TEXT NOT NULL DEFAULT ''"),
+        ):
             if name not in columns:
                 conn.execute(f"ALTER TABLE matches ADD COLUMN {name} {kind}")
         for side in ("host", "guest"):
@@ -91,6 +96,12 @@ class LocalStore:
                 if name not in columns:
                     conn.execute(f"ALTER TABLE matches ADD COLUMN {name} INTEGER")
         conn.execute("UPDATE matches SET my_side = 'client' WHERE my_side = 'guest'")
+        # Earlier clients committed pushed=1 before writing the status. An
+        # interruption between them left these rows out of both sync queues.
+        conn.execute("""
+            UPDATE matches SET report_status = 'pending', ranked = 0
+            WHERE report_version = 2 AND pushed = 1 AND report_status = ''
+        """)
 
     @staticmethod
     def is_client_side(my_side: str | None) -> bool:
@@ -215,6 +226,9 @@ class LocalStore:
         """サーバー戦績を取り込む。戻り値は新規 insert 数。"""
         inserted = 0
         with self._connect() as conn:
+            # Poll and history pages can deliver the same match concurrently.
+            # Serialize the lookup together with the merge, including inserts.
+            conn.execute("BEGIN IMMEDIATE")
             for row in rows:
                 server_id = str(row["id"])
                 played_at = float(row["played_at"])
@@ -245,7 +259,8 @@ class LocalStore:
                           host_char = ?, guest_char = ?,
                           host_profile = ?, guest_profile = ?,
                           ranked = ?, match_rank = ?,
-                          host_wins = ?, guest_wins = ?, source = ?, report_status = 'confirmed'
+                          host_wins = ?, guest_wins = ?, source = ?,
+                          report_status = 'confirmed', report_reason = ''
                         WHERE server_id = ?
                         """,
                         (
@@ -315,7 +330,8 @@ class LocalStore:
                           host_char = ?, guest_char = ?,
                           host_profile = ?, guest_profile = ?,
                           ranked = ?, match_rank = ?,
-                          host_wins = ?, guest_wins = ?, report_status = 'confirmed'
+                          host_wins = ?, guest_wins = ?,
+                          report_status = 'confirmed', report_reason = ''
                         WHERE id = ?
                         """,
                         (
@@ -452,32 +468,52 @@ class LocalStore:
 
     def mark_pushed(self, local_id: str, server_id_or_none: str | None) -> None:
         with self._connect() as conn:
-            if server_id_or_none:
-                try:
-                    conn.execute(
-                        "UPDATE matches SET pushed = 1, server_id = ? WHERE id = ?",
-                        (server_id_or_none, local_id),
-                    )
-                    return
-                except sqlite3.IntegrityError:
-                    # 同じ server_id が別行に紐付いている (pull 済み) 場合は
-                    # pushed だけ立てて同期の無限リトライを防ぐ
-                    pass
-            conn.execute(
-                "UPDATE matches SET pushed = 1 WHERE id = ?",
-                (local_id,),
-            )
+            self._mark_pushed(conn, local_id, server_id_or_none)
 
-    def accept_report(self, local_id: str, server_id: str | None, status: str) -> None:
-        """Pending/conflict is a durable acknowledgement, not a confirmed win."""
-        self.mark_pushed(local_id, server_id)
-        # Only pulling the canonical row marks it confirmed. Until then its
-        # local wall-clock timestamp must not advance the incremental cursor.
-        if status in ("confirmed", "imported", "duplicate"):
-            status = "pending"
+    @staticmethod
+    def _mark_pushed(conn: sqlite3.Connection, local_id: str, server_id: str | None) -> None:
+        # If a pull already assigned the server ID to a different row, we can
+        # still acknowledge delivery without stealing the unique ID.
+        conn.execute("""
+            UPDATE matches SET pushed = 1,
+                server_id = CASE WHEN EXISTS (SELECT 1 FROM matches WHERE server_id = ?)
+                                 THEN server_id ELSE COALESCE(?, server_id) END
+            WHERE id = ?
+        """, (server_id or None, server_id or None, local_id))
+
+    def accept_report(self, local_id: str, server_id: str | None, status: str, reason: str = "") -> None:
+        """Commit delivery and report state together. Only a canonical pull confirms a row."""
+        server_id = server_id or None
+        confirmed = status in ("confirmed", "imported", "duplicate")
         with self._connect() as conn:
-            conn.execute("UPDATE matches SET report_status = ?, battle_id = COALESCE(?, battle_id), ranked = CASE WHEN ? IN ('pending', 'conflict') THEN 0 ELSE ranked END WHERE id = ?",
-                         (status, server_id, status, local_id))
+            # A poll, an immediate POST and a deferred upload can overlap.
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM matches WHERE id = ?", (local_id,)).fetchone()
+            if row is None or row["report_status"] == "confirmed":
+                return
+            if row["report_version"] == 2:
+                known_id = row["server_id"] or row["battle_id"]
+                if server_id and known_id and server_id != known_id:
+                    return
+                if confirmed:
+                    # Wait for the authoritative timestamp, characters and rank.
+                    reason = "awaiting_match"
+                elif status not in ("pending", "conflict") or row["report_reason"] == "awaiting_match":
+                    return
+                elif status == "pending":
+                    if row["report_status"] == "conflict" or (row["server_id"] and not server_id):
+                        return
+                    if not reason:
+                        reason = row["report_reason"]
+            if confirmed:
+                status = "pending"
+            self._mark_pushed(conn, local_id, server_id)
+            conn.execute("""
+                UPDATE matches SET report_status = ?, report_reason = ?,
+                    battle_id = COALESCE(?, battle_id),
+                    ranked = CASE WHEN ? IN ('pending', 'conflict') THEN 0 ELSE ranked END
+                WHERE id = ?
+            """, (status, reason or "", server_id, status, local_id))
 
     def pending_report_ids(self) -> list[str]:
         with self._connect() as conn:
@@ -485,7 +521,11 @@ class LocalStore:
 
     def bind_battle(self, local_id: str, match_id: str) -> None:
         with self._connect() as conn:
-            conn.execute("UPDATE matches SET battle_id = ? WHERE id = ?", (match_id, local_id))
+            # A late presence response may fill a missing ID, never replace one.
+            conn.execute("""
+                UPDATE matches SET battle_id = ?
+                WHERE id = ? AND battle_id IS NULL AND (server_id IS NULL OR server_id = ?)
+            """, (match_id, local_id, match_id))
 
     def mark_pushed_for_report(
         self,
@@ -546,7 +586,20 @@ class LocalStore:
         opp_profile_like: str = "",
         ranked_only: bool = False,
     ) -> list[dict]:
-        clauses: list[str] = []
+        # When a pull won the race against a local save, the unique server ID
+        # already belongs to the canonical row. Keep both sources for diagnosis
+        # but count that exact battle once. Never merge by timestamp or names.
+        clauses = ["""
+            NOT (
+                report_version = 2 AND server_id IS NULL AND battle_id IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM matches AS canonical
+                    WHERE canonical.server_id = matches.battle_id
+                      AND canonical.report_status = 'confirmed'
+                      AND canonical.my_side = matches.my_side
+                )
+            )
+        """]
         params: list[Any] = []
 
         if my_char is not None:

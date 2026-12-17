@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -17,6 +18,8 @@ from sqlalchemy import select
 import db
 
 START_JOIN_SECONDS = 3
+MAX_START_AGE_SEC = 30
+END_TOLERANCE_SEC = 10
 CORE_FIELDS = ("winner", "host_char", "guest_char", "host_profile", "guest_profile", "host_wins", "guest_wins")
 
 
@@ -54,12 +57,18 @@ async def lock_users(s, user_ids: list[str]):
 
 async def announce(*, user_id: str, client_id: str, side: str, post_id: str = "",
                    host_user_id: str | None = None, guest_user_id: str | None = None,
+                   guest_hint: str | None = None,
                    host_profile: str = "", guest_profile: str = "", match_rank: str | None = None,
-                   ended: bool = False, start_age_sec: float = 0) -> str | None:
-    now = db.utcnow()
+                   ended: bool = False, start_age_sec: float = 0,
+                   received_at: datetime | None = None) -> str | None:
+    # Server-side authentication and lock waits are not part of the game.
+    now = received_at or db.utcnow()
     started_at = now - timedelta(seconds=start_age_sec)
+    # An IP hint can locate an authenticated start, but cannot identify
+    # an opponent by itself. Never persist the hint without that start.
+    candidate_guest = guest_user_id or guest_hint
     async with db.session() as s, s.begin():
-        await lock_users(s, sorted({x for x in (user_id, host_user_id, guest_user_id) if x}))
+        await lock_users(s, sorted({x for x in (user_id, host_user_id, candidate_guest) if x}))
         ticket = await s.get(db.BattleTicket, (user_id, client_id))
         if ticket is not None:
             if ticket.side != side or ticket.host_profile != host_profile or ticket.guest_profile != guest_profile:
@@ -69,7 +78,7 @@ async def announce(*, user_id: str, client_id: str, side: str, post_id: str = ""
             return ticket.match_id
         if ended:
             return None  # Never manufacture a start from a delayed end/retry.
-        if start_age_sec > 30:
+        if start_age_sec > MAX_START_AGE_SEC:
             return None  # A late first announcement is not reliable start evidence.
 
         # A new game closes this player's previous starts (including the peer).
@@ -83,15 +92,15 @@ async def announce(*, user_id: str, client_id: str, side: str, post_id: str = ""
         await s.flush()
 
         match_id = uuid4().hex
-        if post_id and host_user_id and guest_user_id and host_user_id != guest_user_id:
+        if post_id and host_user_id and candidate_guest and host_user_id != candidate_guest:
             other_side = "guest" if side == "host" else "host"
-            peer_uid = guest_user_id if side == "host" else host_user_id
+            peer_uid = candidate_guest if side == "host" else host_user_id
             candidates = list((await s.scalars(select(db.BattleTicket).where(
                 db.BattleTicket.user_id == peer_uid,
                 db.BattleTicket.side == other_side,
                 db.BattleTicket.post_id == post_id,
                 db.BattleTicket.host_user_id == host_user_id,
-                (db.BattleTicket.guest_user_id == guest_user_id) | db.BattleTicket.guest_user_id.is_(None),
+                (db.BattleTicket.guest_user_id == candidate_guest) | db.BattleTicket.guest_user_id.is_(None),
                 db.BattleTicket.host_profile == host_profile,
                 db.BattleTicket.guest_profile == guest_profile,
                 db.BattleTicket.closed_at.is_(None),
@@ -103,6 +112,7 @@ async def announce(*, user_id: str, client_id: str, side: str, post_id: str = ""
                 occupied = await s.scalar(select(db.BattleTicket).where(db.BattleTicket.match_id == peer.match_id, db.BattleTicket.side == side))
                 if occupied is None:
                     match_id = peer.match_id
+                    guest_user_id = candidate_guest
                     peer.guest_user_id = guest_user_id
         s.add(db.BattleTicket(
             user_id=user_id, client_id=client_id, match_id=match_id, side=side,
@@ -111,6 +121,37 @@ async def announce(*, user_id: str, client_id: str, side: str, post_id: str = ""
             started_at=started_at,
         ))
         return match_id
+
+
+def _can_bind_early(report: db.MatchReport, ticket: db.BattleTicket) -> bool:
+    """A normal retry must pass the same checks as a late start notification."""
+    if (report.status != "pending" or report.reason != "missing_battle_start"
+            or report.match_id is not None or report.side != ticket.side or ticket.closed_at is not None):
+        return False
+    data = report.payload
+    duration = data.get("duration_sec")
+    if (duration is None or data.get("match_id") not in (None, "", ticket.match_id)
+            or data.get("id", ticket.post_id) != ticket.post_id
+            or data.get("host_profile", "") != ticket.host_profile
+            or data.get("guest_profile", "") != ticket.guest_profile):
+        return False
+    expected = utc(ticket.started_at) + timedelta(seconds=duration)
+    return abs((expected - utc(report.received_at)).total_seconds()) <= END_TOLERANCE_SEC
+
+
+async def early_result(user_id: str, client_id: str, side: str, match_id: str) -> dict | None:
+    """Only retry a raced result for this same authenticated, still-open start."""
+    async with db.session() as s:
+        pair = (await s.execute(select(db.MatchReport, db.BattleTicket).join(db.BattleTicket, (
+            (db.MatchReport.user_id == db.BattleTicket.user_id) &
+            (db.MatchReport.client_id == db.BattleTicket.client_id)
+        )).where(
+            db.MatchReport.user_id == user_id, db.MatchReport.client_id == client_id,
+            db.BattleTicket.match_id == match_id, db.BattleTicket.side == side,
+        ))).one_or_none()
+        if pair is None or not _can_bind_early(*pair):
+            return None
+        return pair[0].payload
 
 
 def response(report: db.MatchReport, *, created: bool = False, ranked: bool = False) -> dict:
@@ -161,39 +202,71 @@ async def _rate(s, match: db.Match, users: dict[str, db.User]) -> None:
         user.ts_sigma = sum(r.ts_sigma for r in all_ratings.values()) / len(all_ratings)
 
 
+def _participants(user_id: str, ticket: db.BattleTicket | None) -> set[str]:
+    if ticket is None:
+        return {user_id}
+    return {uid for uid in (user_id, ticket.host_user_id, ticket.guest_user_id) if uid}
+
+
+@asynccontextmanager
+async def _locked_submission(user_id: str, client_id: str):
+    """Serialize even missing starts with announce(), in stable participant order."""
+    key = (user_id, client_id)
+    required = None
+    while True:
+        async with db.session() as s, s.begin():
+            if required is None:
+                required = _participants(user_id, await s.get(db.BattleTicket, key))
+            users = {u.id: u for u in await lock_users(s, sorted(required))}
+            ticket = await s.get(db.BattleTicket, key, populate_existing=True)
+            observed = _participants(user_id, ticket)
+            if not observed.issubset(required):
+                # A start or a peer arrived while waiting. Release all locks
+                # before expanding the set, never acquire a lower ID out of order.
+                required.update(observed)
+                continue
+            yield s, ticket, users
+            return
+
+
 async def submit(*, user_id: str, client_id: str, match_id: str, side: str, payload: dict,
                  ranked_limit: int = 5, gap_minutes: int = 30) -> dict:
-    async with db.session() as s:
-        ticket = await s.get(db.BattleTicket, (user_id, client_id))
-    if ticket is None:
-        return await quarantine(user_id, side, payload, "missing_battle_start", client_id)
-    if ticket.side != side or (match_id and ticket.match_id != match_id):
-        raise ValueError("match ID does not belong to this report")
     now = db.utcnow()
-    async with db.session() as s, s.begin():
-        users = {u.id: u for u in await lock_users(s, sorted({x for x in (user_id, ticket.host_user_id, ticket.guest_user_id) if x}))}
-        # Re-read after acquiring the pair lock; the peer may just have joined.
-        ticket = await s.get(db.BattleTicket, (user_id, client_id), populate_existing=True)
-        ticket.closed_at = ticket.closed_at or now
+    async with _locked_submission(user_id, client_id) as (s, ticket, users):
+        if ticket is not None and (ticket.side != side or (match_id and ticket.match_id != match_id)):
+            raise ValueError("match ID does not belong to this report")
         report = await s.get(db.MatchReport, (user_id, client_id))
         if report is not None:
-            changed = any(report.payload.get(k) != payload.get(k) for k in CORE_FIELDS)
+            if report.match_id is None and report.reason != "missing_battle_start":
+                return response(report)  # Never promote old or conflicting evidence.
+            changed = report.side != side or any(report.payload.get(k) != payload.get(k) for k in CORE_FIELDS)
+            if report.match_id is None and match_id and report.payload.get("match_id") not in (None, "", match_id):
+                changed = True
             if changed:
                 report.conflict_payload = payload
                 # Never rewrite an already confirmed result based on a changed retry.
                 if report.status != "confirmed":
                     report.status, report.reason = "conflict", "changed_result"
                 return {**response(report), "status": "conflict", "reason": "changed_result", "recorded": False}
+            if ticket is None:
+                return response(report)
             if report.status == "confirmed":
                 match = await s.get(db.Match, ticket.match_id)
                 return response(report, ranked=bool(match and match.ranked))
+            if report.match_id is None:
+                if not _can_bind_early(report, ticket):
+                    return response(report)
+                report.match_id, report.reason = ticket.match_id, "waiting_for_peer"
         else:
-            report = db.MatchReport(user_id=user_id, client_id=client_id, match_id=ticket.match_id,
+            if ticket is None and match_id:
+                payload = {**payload, "match_id": match_id}
+            report = db.MatchReport(user_id=user_id, client_id=client_id, match_id=ticket.match_id if ticket else None,
                 side=side, payload=payload, client_played_at=client_time(payload), received_at=now,
-                status="pending", reason="waiting_for_peer")
+                status="pending", reason="waiting_for_peer" if ticket else "missing_battle_start")
             s.add(report)
-        if report.match_id is None:
-            report.match_id = ticket.match_id
+            if ticket is None:
+                return response(report)
+        ticket.closed_at = ticket.closed_at or now
         if (payload.get("host_profile", "") != ticket.host_profile or payload.get("guest_profile", "") != ticket.guest_profile):
             report.status, report.reason = "conflict", "players_changed"
         await s.flush()
@@ -224,7 +297,7 @@ async def submit(*, user_id: str, client_id: str, match_id: str, side: str, payl
                 r.reason = "missing_battle_duration"
                 return response(report)
             ended_at = utc(origin.started_at) + timedelta(seconds=duration)
-            if ended_at > now + timedelta(seconds=10):
+            if ended_at > now + timedelta(seconds=END_TOLERANCE_SEC):
                 r.reason = "invalid_battle_duration"
                 return response(report)
             times.append(min(ended_at, now))

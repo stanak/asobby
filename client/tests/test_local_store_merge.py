@@ -1,13 +1,17 @@
 """ローカル戦績マージの重複排除テスト。"""
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from local_store import LocalStore
+from stats_window import _result_symbol, _sync_label, aggregate_by_my_char, compute_summary
 
 
 @contextmanager
@@ -23,6 +27,110 @@ def temporary_store():
             return conn
         with patch.object(LocalStore, "_connect", tracked_connect):
             yield LocalStore(Path(tmp) / "matches.db")
+
+
+def v2_game() -> dict:
+    return dict(my_side="client", winner="guest", host_char=15, guest_char=3,
+                host_profile="host", guest_profile="guest", played_at=100,
+                client_id="a" * 32, report_version=2, duration_sec=90)
+
+
+def test_unsent_and_pending_keep_observed_result_in_personal_stats():
+    with temporary_store() as store:
+        cid = store.record_local(**v2_game())
+        row, = store.fetch_all()
+        unsent = _sync_label(row)
+        assert _result_symbol(row) == "○"
+        assert compute_summary([row]).wins == aggregate_by_my_char([row])[0].wins == 1
+        store.accept_report(cid, None, "pending", "missing_battle_start")
+        store.accept_report(cid, None, "pending")  # An older client omitted the reason.
+        row, = store.fetch_all()
+        assert _result_symbol(row) == "○" and _sync_label(row) != unsent
+        assert row["report_reason"] == "missing_battle_start"
+        assert store.pending_report_ids() == [cid] and not store.fetch_unpushed()
+        assert compute_summary([row]).wins == aggregate_by_my_char([row])[0].wins == 1
+
+
+def test_ack_and_delivery_roll_back_together():
+    with temporary_store() as store:
+        cid = store.record_local(**v2_game())
+        with store._connect() as conn:
+            conn.execute("""
+                CREATE TRIGGER fail_status BEFORE UPDATE OF report_status ON matches
+                BEGIN SELECT RAISE(ABORT, 'failed status write'); END
+            """)
+        with pytest.raises(sqlite3.IntegrityError, match="failed status write"):
+            store.accept_report(cid, "b" * 32, "pending", "waiting_for_peer")
+        row, = store.fetch_unpushed()
+        assert row["id"] == cid and row["server_id"] is None
+        assert row["report_status"] == row["report_reason"] == ""
+
+
+def test_interrupted_v2_ack_is_polled_after_restart_without_reposting():
+    with temporary_store() as store:
+        cid = store.record_local(**v2_game())
+        store.mark_pushed(cid, None)  # Simulate a crash between the old client's two commits.
+        legacy = store.record_local(my_side="host", winner="host", host_char=0, guest_char=1,
+                                    played_at=500, host_profile="Alice", guest_profile="Bob")
+        store.mark_pushed(legacy, None)
+        store = LocalStore(store.db_path)
+        assert store.pending_report_ids() == [cid] and not store.fetch_unpushed()
+        assert compute_summary(store.fetch_all()).wins == 2  # Both v1 and pending v2.
+
+
+def test_stale_ack_cannot_overwrite_confirmed_state_or_advance_local_clock():
+    with temporary_store() as store:
+        game = v2_game()
+        cid, mid = store.record_local(**game), "b" * 32
+        store.accept_report(cid, mid, "pending", "waiting_for_peer")
+        store.accept_report(cid, None, "pending", "missing_battle_start")
+        assert store.fetch_all()[0]["report_reason"] == "waiting_for_peer"
+        store.accept_report(cid, mid, "confirmed")
+        store.accept_report(cid, mid, "pending", "waiting_for_peer")
+        assert store.fetch_all()[0]["report_reason"] == "awaiting_match"
+        assert store.max_server_played_at() == 0
+        store.merge_server_rows([{**game, "id": mid, "played_at": 482, "ranked": 1}])
+        for status in ("pending", "conflict", "duplicate"):
+            store.accept_report(cid, mid, status, "stale")
+        store.bind_battle(cid, "c" * 32)
+        row, = store.fetch_all()
+        assert row["report_status"] == "confirmed" and row["report_reason"] == ""
+        assert row["ranked"] == 1 and row["server_id"] == row["battle_id"] == mid
+        assert not store.pending_report_ids() and store.max_server_played_at() == 482
+        assert compute_summary([row]).wins == aggregate_by_my_char([row])[0].wins == 1
+
+
+def test_unrecognized_ack_cannot_remove_v2_row_from_queue_or_hide_conflict():
+    with temporary_store() as store:
+        cid, mid = store.record_local(**v2_game()), "b" * 32
+        store.accept_report(cid, None, "unknown")
+        assert store.fetch_unpushed_by_id(cid)
+        store.accept_report(cid, mid, "conflict", "result_disagreement")
+        store.accept_report(cid, mid, "pending", "waiting_for_peer")
+        store.accept_report(cid, "c" * 32, "confirmed")
+        row, = store.fetch_all()
+        assert row["report_status"] == "conflict" and row["report_reason"] == "result_disagreement"
+        assert row["server_id"] == mid and _result_symbol(row) == "○"
+        assert compute_summary([row]).wins == 1 and not row["ranked"]
+
+
+def test_early_server_pull_and_late_ack_count_same_game_once_but_keep_rematch():
+    with temporary_store() as store:
+        game, mid = v2_game(), "b" * 32
+        canonical = dict(game, id=mid, ranked=True, played_at=482)
+        assert store.merge_server_rows([canonical]) == 1
+        cid = store.record_local(**game)
+        store.accept_report(cid, mid, "duplicate")
+        assert store.merge_server_rows([canonical]) == 0
+        # Same profiles, time and result, but no proof it is the same game.
+        other = store.record_local(**dict(game, client_id="c" * 32))
+        store.accept_report(other, None, "pending", "missing_battle_start")
+        rows = store.fetch_all()
+        assert len(rows) == compute_summary(rows).wins == 2
+        assert {row["id"] for row in rows} == {mid, other}
+        assert len(store.query(ranked_only=True)) == 1
+        with store._connect() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM matches").fetchone()[0] == 3
 
 
 def test_merge_server_rows_skips_duplicate_after_sync_link():

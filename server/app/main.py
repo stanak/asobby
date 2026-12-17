@@ -17,12 +17,13 @@ import threading
 import time
 import socket
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Dict, Literal, Optional
 from uuid import uuid4
+from weakref import WeakValueDictionary
 from urllib.parse import quote, urlencode, urlparse
 
 import httpx
@@ -39,6 +40,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 from sqlalchemy import select
+from sqlalchemy.orm import load_only
 
 import db
 import match_identity
@@ -492,6 +494,8 @@ def _apply_guest_identity(rec: PostRecord, user: db.User) -> bool:
         and post.guest_name == db.lobby_display_name(user)
     ):
         return False
+    if rec.guest_user_id != user.id:
+        rec.guest_identity_confirmed = False
     rec.guest_user_id = user.id
     rec.guest_rank = user.rank
     post.guest_user_id = user.id
@@ -513,7 +517,10 @@ def _clear_guest_identity(rec: PostRecord) -> None:
 def _clear_guest_connection_display(rec: PostRecord) -> bool:
     """接続表示・プローブ用状態をクリア。rec の guest 同定は結果報告用に保持。"""
     post = rec.post
-    changed = False
+    # Keep the ID for late legacy results, but its authentication belonged
+    # to the old connection. A probe must not restore it for the next guest.
+    changed = rec.guest_identity_confirmed
+    rec.guest_identity_confirmed = False
     if rec.guest_ip:
         rec.guest_ip = ""
         changed = True
@@ -745,10 +752,13 @@ async def _bump_session_games(host_user_id: str, guest_user_id: Optional[str]) -
     await _persist_record(rec)
 
 
-# /posts/result・/matches/report・/matches/sync の dedup 判定と insert が並行実行
-# されると、互いの行が見えず同一対戦が二重登録される (check-then-insert レース)。
-# 対戦終了時にホスト報告とゲスト報告がほぼ同時に届くため、書き込み区間を直列化する。
+# PostgreSQL serializes the actual decision on participant rows. Within this
+# process also keep each reporter's start, retry and post-commit work in order.
+# Only active or queued operations retain locks. Legacy writes need exclusivity:
+# they still search for duplicates without a shared identity.
 MATCH_WRITE_LOCK = asyncio.Lock()
+_MATCH_USER_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
 
 _DIAG_LOG_PATH = os.path.join(
     os.environ.get("ASOBBY_STORE_DIR", tempfile.gettempdir()),
@@ -765,6 +775,32 @@ def _diag_log(line: str) -> None:
             f.write(f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%S}Z {line}\n")
     except OSError:
         pass
+
+
+@asynccontextmanager
+async def _match_write(operation: str, *participants: str | None):
+    queued = time.monotonic()
+    ids = sorted({uid for uid in participants if uid})
+    async with AsyncExitStack() as stack:
+        if ids and db.supports_match_row_locks():
+            # The admission lock never covers I/O or a participant wait in v2.
+            async with MATCH_WRITE_LOCK:
+                locks = [_MATCH_USER_LOCKS.setdefault(uid, asyncio.Lock()) for uid in ids]
+        else:
+            # Drain concurrent v2 writers, then keep new writers out until the
+            # legacy check-and-insert is complete. SQLite always uses this path.
+            await stack.enter_async_context(MATCH_WRITE_LOCK)
+            locks = [lock for _, lock in sorted(_MATCH_USER_LOCKS.items())]
+        for lock in locks:
+            await stack.enter_async_context(lock)
+        acquired = time.monotonic()
+        try:
+            yield
+        finally:
+            held = time.monotonic() - acquired
+            wait = acquired - queued
+            if wait >= 2 or held >= 2:
+                _diag_log(f"slow_match_write: op={operation} wait={wait:.3f}s held={held:.3f}s")
 
 
 NET_CHECKING = 2  # hisoutensoku net_status: 接続処理中 (キャラセレ/ロード)
@@ -1057,7 +1093,9 @@ def post_record_from_dict(data: dict[str, Any]) -> PostRecord:
         rec.post.ranked_active = False
         rec.post.supports_messages = False
         rec.post.ping_warn_enabled = False
-    if not rec.post.guest_user_id and rec.guest_user_id:
+    if not rec.post.guest_connected:
+        rec.guest_identity_confirmed = False
+    elif not rec.post.guest_user_id and rec.guest_user_id:
         rec.post.guest_user_id = rec.guest_user_id
     return rec
 
@@ -2326,6 +2364,11 @@ def _bucket_stats(matches: list[db.Match], user_id: str) -> dict[str, Any]:
     }
 
 
+def _personal_win_rate(wins: int, losses: int) -> float:
+    """Match the personal Web and Windows views. Draws are games, not decisions."""
+    return round(wins / (wins + losses), 4) if wins + losses else 0.0
+
+
 def _group_by_char(
     matches: list[db.Match], user_id: str, *, mine: bool
 ) -> list[dict[str, Any]]:
@@ -2351,7 +2394,7 @@ def _group_by_char(
             "wins": b["wins"],
             "losses": b["losses"],
             "draws": b["draws"],
-            "win_rate": round(b["wins"] / b["games"], 4) if b["games"] else 0.0,
+            "win_rate": _personal_win_rate(b["wins"], b["losses"]),
         })
     out.sort(key=lambda x: x["games"], reverse=True)
     return out
@@ -2381,7 +2424,7 @@ def _group_by_profile(
             "wins": b["wins"],
             "losses": b["losses"],
             "draws": b["draws"],
-            "win_rate": round(b["wins"] / b["games"], 4) if b["games"] else 0.0,
+            "win_rate": _personal_win_rate(b["wins"], b["losses"]),
         })
     out.sort(key=lambda x: x["games"], reverse=True)
     return out
@@ -2389,15 +2432,14 @@ def _group_by_profile(
 
 def compute_user_stats(matches: list[db.Match], user_id: str) -> dict[str, Any]:
     total = _bucket_stats(matches, user_id)
+    total["win_rate"] = _personal_win_rate(total["wins"], total["losses"])
     recent: dict[str, dict[str, Any]] = {}
     for n in (30, 50, 100):
-        subset = matches[:n]
-        g = len(subset)
-        w = sum(1 for m in subset if _match_user_view(m, user_id)[3])
+        subset = _bucket_stats(matches[:n], user_id)
         recent[str(n)] = {
-            "games": g,
-            "wins": w,
-            "win_rate": round(w / g, 4) if g else 0.0,
+            "games": subset["games"],
+            "wins": subset["wins"],
+            "win_rate": _personal_win_rate(subset["wins"], subset["losses"]),
         }
     return {
         "total": total,
@@ -2899,17 +2941,19 @@ def _sync_row_from_item(user_id: str, item: SyncMatchIn, match_id: str, played_a
 @app.get("/stats/me/matches")
 async def stats_me_matches(
     request: Request,
+    response: Response,
     since: float = 0,
     limit: int = 500,
     date_from: str = "",
     date_to: str = "",
 ) -> dict[str, Any]:
-    """ログインユーザーの対戦一覧 (played_at 昇順)。"""
+    """確定行だけを同期する。個人用の未確定報告は別の経路で取得する。"""
+    response.headers["Cache-Control"] = "private, no-store"
     sess = await resolve_session(request)
     if sess is None:
         raise HTTPException(status_code=401, detail="invalid or expired session")
     if not db.is_configured():
-        return {"ok": True, "matches": []}
+        return {"ok": True, "user_id": sess["id"], "matches": [], "total": 0}
 
     limit = min(max(1, limit), 5000)
     dt_from = _parse_jst_date_start(date_from) if date_from.strip() else None
@@ -2933,7 +2977,7 @@ async def stats_me_matches(
         if item["id"] in report_ids:
             item.update(report_version=2, client_id=report_ids[item["id"]])
     total = await db.count_user_matches(sess["id"])
-    return {"ok": True, "matches": matches, "total": total}
+    return {"ok": True, "user_id": sess["id"], "matches": matches, "total": total}
 
 
 @app.get("/replays")
@@ -3063,15 +3107,16 @@ async def sync_matches(body: SyncMatchesIn, request: Request) -> dict[str, Any]:
     user_id = sess["id"]
     results: list[dict[str, Any]] = []
 
-    existing_ids = await db.filter_existing_match_ids(
-        [_sync_match_id(user_id, m.client_id) for m in body.matches]
-    )
-    async with MATCH_WRITE_LOCK:
-        for item in body.matches:
-            if item.report_version == 2 or item.match_id:
+    # Serialize the check and insert for ONE game. A large backlog must
+    # yield the lock between rows to time-sensitive live starts and results.
+    for item in body.matches:
+        identified = item.report_version == 2 or bool(item.match_id)
+        async with _match_write("sync", user_id if identified else None):
+            if identified:
                 host_side = item.my_side == "host"
                 payload = {
                     "winner": item.winner, "played_at": item.played_at,
+                    "match_id": item.match_id,
                     "duration_sec": item.duration_sec,
                     "host_char": item.my_char if host_side else item.opp_char,
                     "guest_char": item.opp_char if host_side else item.my_char,
@@ -3086,7 +3131,8 @@ async def sync_matches(body: SyncMatchesIn, request: Request) -> dict[str, Any]:
                                 "reason": result["reason"]})
                 continue
             match_id = _sync_match_id(user_id, item.client_id)
-            if match_id in existing_ids:
+            # Another batch could have inserted this legacy ID between rows.
+            if await db.get_match_by_id(match_id) is not None:
                 results.append({
                     "client_id": item.client_id,
                     "server_id": match_id,
@@ -3254,7 +3300,6 @@ async def sync_matches(body: SyncMatchesIn, request: Request) -> dict[str, Any]:
             # Make earlier rows of this SAME batch visible to subsequent dedup
             # queries; delaying all inserts until the end missed these rows.
             await db.bulk_insert_matches([row])
-            existing_ids.add(match_id)
             results.append({
                 "client_id": item.client_id,
                 "server_id": match_id,
@@ -3295,14 +3340,113 @@ async def my_match_reports(request: Request, limit: int = Query(100, ge=1, le=50
             } for r in reports]}
 
 
-@app.get("/stats/me")
-async def stats_me(request: Request) -> dict[str, Any]:
+def _private_report_item(report: db.MatchReport) -> dict[str, Any]:
+    """Only the reporter's original, displayable observations. Never serve raw payloads."""
+    payload = report.payload
+    host = report.side == "host"
+    item = {
+        "client_id": report.client_id, "match_id": report.match_id,
+        "status": report.status, "reason": report.reason,
+        "received_at": _dt_ts(report.received_at),
+        "client_played_at": _dt_ts(report.client_played_at) if report.client_played_at else None,
+        "my_side": "host" if host else "client",
+        "winner": payload.get("winner") if payload.get("winner") in ("host", "guest", "draw") else None,
+    }
+    for side in ("host", "guest"):
+        # Older batches may store relative fields instead of host/guest fields.
+        rel = "my" if (side == "host") == host else "opp"
+        char = payload.get(f"{side}_char", payload.get(f"{rel}_char"))
+        if type(char) is not int or not 0 <= char <= 20:
+            char = None
+        elif payload.get(f"{side}_random") is True:
+            char = 20
+        item[f"{side}_char"] = char
+        profile = payload.get(f"{side}_profile", payload.get(f"{rel}_profile"))
+        item[f"{side}_profile"] = profile[:64] if isinstance(profile, str) else ""
+        wins = payload.get(f"{side}_wins")
+        item[f"{side}_wins"] = wins if type(wins) is int and 0 <= wins <= 9 else None
+    return item
+
+
+@app.get("/stats/me/unconfirmed")
+async def unconfirmed_reports(request: Request, limit: int = Query(50, ge=1, le=100),
+                              before: str | None = Query(None, max_length=85)) -> JSONResponse:
+    """Private, read-only history of receipts excluded from all canonical statistics."""
     sess = await resolve_session(request)
     if sess is None:
         raise HTTPException(status_code=401, detail="invalid or expired session")
-    matches = await db.fetch_user_matches(sess["id"])
+    r = db.MatchReport
+    query = select(r).where(r.user_id == sess["id"], r.status.in_(("pending", "conflict")))
+    if before is not None:
+        # Keyset pagination stays stable if a report confirms between page loads.
+        if not re.fullmatch(r"[0-9]{20}-[0-9a-f]{32,64}", before):
+            raise HTTPException(status_code=422, detail="invalid report cursor")
+        stamp, cid = before.split("-")
+        try:
+            ts = datetime.strptime(stamp, "%Y%m%d%H%M%S%f").replace(tzinfo=timezone.utc)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="invalid report cursor") from exc
+        query = query.where((r.received_at < ts) | ((r.received_at == ts) & (r.client_id < cid)))
+    async with db.session() as s:
+        rows = (await s.scalars(query.order_by(r.received_at.desc(), r.client_id.desc()).limit(limit + 1))).all()
+    cursor = None
+    if len(rows) > limit:
+        last = rows[limit - 1]
+        cursor = f"{match_identity.utc(last.received_at):%Y%m%d%H%M%S%f}-{last.client_id}"
+    return JSONResponse({
+        "user_id": sess["id"], "reports": [_private_report_item(row) for row in rows[:limit]],
+        "next_cursor": cursor,
+    }, headers={"Cache-Control": "private, no-store"})
+
+
+async def _personal_history(user_id: str) -> list[db.Match]:
+    """Merge private observations into the owner's statistics only. Never persist this view."""
+    m, r = db.Match, db.MatchReport
+    async with db.session() as s:
+        # Read pending first. If a match confirms between queries, the confirmed
+        # result wins even when the first receipt did not yet have a match ID.
+        reports = (await s.scalars(select(r).where(
+            r.user_id == user_id, r.status.in_(("pending", "conflict"))
+        ).order_by(r.received_at.desc(), r.client_id.desc()))).all()
+        query = select(m, r.client_id).outerjoin(
+            r, (r.match_id == m.id) & (r.user_id == user_id) & (r.status == "confirmed")
+        ).where(
+            ((m.host_user_id == user_id) | (m.guest_user_id == user_id)) & (m.winner != "")
+        ).options(load_only(m.id, m.host_user_id, m.winner, m.played_at, m.ranked,
+                           m.host_profile, m.guest_profile, m.host_char, m.guest_char))
+        confirmed = (await s.execute(query)).all()
+    known = {match.id: match for match, _ in confirmed}
+    seen_matches = set(known)
+    seen_clients = {cid for _, cid in confirmed if cid}
+    rows = list(known.values())
+    for report in reports:
+        if report.client_id in seen_clients or report.match_id in seen_matches:
+            continue
+        item = _private_report_item(report)
+        if item["winner"] is None:
+            continue  # Incomplete legacy payload. Keep visible for diagnosis only.
+        if report.match_id:
+            seen_matches.add(report.match_id)
+        host = report.side == "host"
+        rows.append(db.Match(
+            host_user_id=user_id if host else None, guest_user_id=None if host else user_id,
+            played_at=report.client_played_at or report.received_at, ranked=False,
+            winner=item["winner"], host_char=item["host_char"], guest_char=item["guest_char"],
+            host_profile=item["host_profile"], guest_profile=item["guest_profile"],
+        ))
+    rows.sort(key=lambda row: _dt_ts(row.played_at) if row.played_at else 0, reverse=True)
+    return rows
+
+
+@app.get("/stats/me")
+async def stats_me(request: Request, response: Response) -> dict[str, Any]:
+    sess = await resolve_session(request)
+    if sess is None:
+        raise HTTPException(status_code=401, detail="invalid or expired session")
+    response.headers["Cache-Control"] = "private, no-store"
+    matches = await _personal_history(sess["id"])
     stats = compute_user_stats(matches, sess["id"])
-    ranked_matches = await db.fetch_user_ranked_matches(sess["id"])
+    ranked_matches = [m for m in matches if m.ranked]
     ranked_stats = compute_ranked_stats(ranked_matches, sess["id"])
     char_ratings: Optional[list[dict[str, Any]]] = None
     if sess["rank"] == "ph":
@@ -4517,12 +4661,13 @@ async def net_battle_presence(
     request: Request, body: Optional[PresenceIn] = None
 ) -> dict[str, Any]:
     """対戦中ゲストの自己申告。同定を反映し、ランクマセッション状態を返す。"""
+    received_at = db.utcnow()
     sess = await resolve_session(request)
     if sess is None:
         raise HTTPException(status_code=401, detail="invalid or expired session")
     guest_user = await db.get_user(sess["id"])
     linked: Optional[PostRecord] = None
-    if guest_user is not None and not (body and body.my_side == "host"):
+    if guest_user is not None and not (body and (body.my_side == "host" or body.ended)):
         linked = await _link_guest_to_active_posts(
             guest_user,
             client_ip(request),
@@ -4545,17 +4690,34 @@ async def net_battle_presence(
             raise HTTPException(status_code=422, detail="invalid battle side")
         side = "host" if body.my_side == "host" else "guest"
         try:
-            async with MATCH_WRITE_LOCK:
+            peer_id = None
+            if linked is not None:
+                peer_id = linked.owner_user_id if side == "guest" else linked.guest_user_id
+            async with _match_write("presence", sess["id"], peer_id):
+                guest_id = sess["id"] if side == "guest" else None
+                guest_hint = None
+                if side == "host" and linked and linked.post.guest_connected:
+                    if linked.guest_identity_confirmed:
+                        guest_id = linked.guest_user_id or None
+                    else:
+                        guest_hint = linked.guest_user_id or None
                 match_id = await match_identity.announce(
                     user_id=sess["id"], client_id=body.client_id, side=side,
                     post_id=linked.post.id if linked else "",
                     host_user_id=linked.owner_user_id if linked else (sess["id"] if side == "host" else None),
-                    guest_user_id=(linked.guest_user_id or None) if linked else (sess["id"] if side == "guest" else None),
+                    guest_user_id=guest_id, guest_hint=guest_hint,
                     host_profile=body.host_profile, guest_profile=body.guest_profile,
                     match_rank=linked.post.rank if linked and linked.post.post_type == "ranked" else None,
                     ended=body.ended,
-                    start_age_sec=body.start_age_sec,
+                    start_age_sec=body.start_age_sec, received_at=received_at,
                 )
+                if match_id and not body.ended and body.start_age_sec <= match_identity.MAX_START_AGE_SEC:
+                    # An accepted result is only polled by existing clients.
+                    # Reuse the normal confirmation and ranking path if it arrived first.
+                    early = await match_identity.early_result(sess["id"], body.client_id, side, match_id)
+                    if early is not None:
+                        identity = ResultIdentityIn(report_version=2, client_id=body.client_id, match_id=match_id)
+                        await _submit_identified_result(sess["id"], side, identity, early)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {
@@ -4578,7 +4740,7 @@ async def report_guest_match(body: GuestReportIn, request: Request) -> dict[str,
 
     uid = sess["id"]
     if body.report_version == 2 or body.client_id or body.match_id:
-        async with MATCH_WRITE_LOCK:
+        async with _match_write("report", uid):
             return await _submit_identified_result(uid, "guest", body, body.model_dump())
     guarded = await _legacy_clock_guard(uid, "guest", body.model_dump())
     if guarded is not None:
@@ -4590,7 +4752,7 @@ async def report_guest_match(body: GuestReportIn, request: Request) -> dict[str,
         await _link_guest_to_active_posts(guest_user, guest_ip)
 
     # ゲスト未同定の host 報告と重複しないようプロファイルでも照合する
-    async with MATCH_WRITE_LOCK:
+    async with _match_write("report"):
         guarded = await _legacy_clock_guard(uid, "guest", body.model_dump())
         if guarded is not None:
             return guarded
@@ -4670,7 +4832,7 @@ async def _report_result_inner(body: ReportResultIn) -> dict[str, Any]:
     if body.report_version == 2 or body.client_id or body.match_id:
         if not rec.owner_user_id:
             raise HTTPException(status_code=401, detail="login required for identified results")
-        async with MATCH_WRITE_LOCK:
+        async with _match_write("result", rec.owner_user_id):
             return await _submit_identified_result(rec.owner_user_id, "host", body, body.model_dump(exclude={"owner_token"}))
     if rec.owner_user_id:
         guarded = await _legacy_clock_guard(rec.owner_user_id, "host", body.model_dump(exclude={"owner_token"}))
@@ -4791,7 +4953,7 @@ async def _report_result_inner(body: ReportResultIn) -> dict[str, Any]:
         diag=diag,
     )
 
-    async with MATCH_WRITE_LOCK:
+    async with _match_write("result"):
         if rec.owner_user_id:
             guarded = await _legacy_clock_guard(rec.owner_user_id, "host", body.model_dump(exclude={"owner_token"}))
             if guarded is not None:

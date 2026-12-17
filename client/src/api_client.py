@@ -27,8 +27,11 @@ class ApiClient:
     async def _require_match_identity(self, *, random_selection: bool = False) -> None:
         if self._match_protocol_version >= 2 and (not random_selection or self._random_selection_supported):
             return
+        session = self.session_token
         r = await self.http.get(f"{self.base}/matches/protocol", headers=self._request_headers())
         r.raise_for_status()
+        if session != self.session_token:
+            raise httpx.RequestError("Session changed during protocol check", request=r.request)
         self._match_protocol_version = int(r.json().get("report_version", 0))
         self._random_selection_supported = r.json().get("random_selection") is True
         if self._match_protocol_version < 2:
@@ -333,6 +336,7 @@ class ApiClient:
             f"{self.base}/matches/sync",
             json={"matches": matches},
             headers=self._request_headers(),
+            timeout=httpx.Timeout(10.0, read=30.0),
         )
         r.raise_for_status()
         return r.json()

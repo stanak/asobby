@@ -1,4 +1,5 @@
 """Regression: 6m22s skew, wrong-game promotion, retries and shared identities."""
+import asyncio
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 import time
@@ -355,6 +356,105 @@ async def test_delayed_start_uses_elapsed_duration_not_wall_clock(database):
     assert guest == host
 
 
+def auth_headers(uid):
+    token = main.make_session_token({"id": uid, "name": uid}, 1)
+    return {"Authorization": "Bearer " + token}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("previous", ["disconnected", "new_ip", "ip_guess", "guest_first_ip"])
+async def test_current_guest_can_pair_despite_previous_or_inferred_identity(database, previous):
+    post = main.Post(addr="1.2.3.4:10800", net_status=main.NET_BATTLE,
+                     guest_connected=True, guest_user_id="other")
+    rec = main.PostRecord(post, "owner", "1.2.3.4", owner_user_id="host",
+                          guest_user_id="other", guest_ip="5.6.7.8", guest_identity_confirmed=True)
+    main.RECORDS[post.id] = rec
+    if previous in ("disconnected", "new_ip"):
+        main._clear_guest_connection_display(rec)
+        if previous == "new_ip":
+            await main.apply_guest_probe(rec, bytes([8]) + bytes(6) + bytes([42, 48, 6, 7, 8, 9]))
+    else:
+        rec.guest_identity_confirmed = False
+    order = ["host", "guest"]
+    if previous == "guest_first_ip":
+        # Before the host heartbeat only the guest's IP is known.
+        rec.guest_ip = "127.0.0.1"
+        order.reverse()
+    ids = {side: uuid4().hex for side in order}
+    async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as client:
+        mids = []
+        for side in order:
+            r = await client.post("/matches/presence", headers=auth_headers(side), json={
+                "client_id": ids[side], "post_id": post.id if side == "host" else "",
+                "my_side": "host" if side == "host" else "client", "host_profile": "hp", "guest_profile": "gp",
+            })
+            assert r.status_code == 200, r.text
+            mids.append(r.json()["match_id"])
+        assert mids[0] and mids[0] == mids[1]
+        database[0] += timedelta(seconds=120)
+        for side in order:
+            await submit(ids, mids[0], side, result(database))
+        match, = await matches()
+        assert (match.host_user_id, match.guest_user_id) == ("host", "guest")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_host_only_waits_for_authenticated_peer_not_ip_guess(database, confirmed):
+    post = main.Post(net_status=main.NET_BATTLE, guest_connected=True, guest_user_id="guest")
+    main.RECORDS[post.id] = main.PostRecord(
+        post, "owner", "1.2.3.4", owner_user_id="host", guest_user_id="guest",
+        guest_ip="5.6.7.8", guest_identity_confirmed=confirmed, host_profile="hp", guest_profile="gp")
+    cid = uuid4().hex
+    async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as client:
+        r = await client.post("/matches/presence", headers=auth_headers("host"), json={
+            "client_id": cid, "post_id": post.id, "my_side": "host", "host_profile": "hp", "guest_profile": "gp",
+        })
+        database[0] += timedelta(seconds=120)
+        reply = await submit({"host": cid}, r.json()["match_id"], "host", result(database))
+        if confirmed:
+            assert reply["reason"] == "missing_peer_start" and not await matches()
+        else:
+            match, = await matches()
+            assert match.guest_user_id is None and not match.ranked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("via_sync", [False, True])
+@pytest.mark.parametrize("situation", ["late", "ended", "wrong_id", "old_report", "changed_players", "too_late", "wrong_side"])
+async def test_start_after_result_requires_matching_evidence(database, via_sync, situation):
+    cid = uuid4().hex
+    mid = uuid4().hex if situation == "wrong_id" else ""
+    headers = auth_headers("guest")
+    data = dict(result(database, duration=15), client_id=cid, report_version=2, match_id=mid)
+    async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as client:
+        if via_sync:
+            data.update(my_side="client", my_char=5, opp_char=0, my_profile="gp", opp_profile="hp")
+            r = await client.post("/matches/sync", headers=headers, json={"matches": [data]})
+            report = r.json()["results"][0]
+        else:
+            r = await client.post("/matches/report", headers=headers, json=data)
+            report = r.json()
+        assert report["reason"] == "missing_battle_start" and not await matches()
+        if situation == "old_report":
+            database[0] += timedelta(days=1)
+        for _ in range(2):
+            r = await client.post("/matches/presence", headers=headers, json={
+                "client_id": cid, "my_side": "host" if situation == "wrong_side" else "client",
+                "host_profile": "hp", "guest_profile": "other" if situation == "changed_players" else "gp",
+                "start_age_sec": 31 if situation == "too_late" else 14.9, "ended": situation == "ended",
+            })
+            assert r.status_code == 200, r.text
+        status = await client.get("/matches/reports", headers=headers)
+        report, = status.json()["reports"]
+        if situation == "late":
+            match, = await matches()
+            assert report["status"] == "confirmed" and report["match"]["id"] == match.id
+            assert match.host_user_id is None and match.guest_user_id == "guest" and not match.ranked
+        else:
+            assert report["status"] == "pending" and not await matches()
+
+
 @pytest.mark.asyncio
 async def test_single_asobby_player_can_record_casual(database):
     cid = uuid4().hex
@@ -391,3 +491,234 @@ async def test_ranked_limit_with_reversed_delayed_results(database):
             await submit(ids, mid, side, payload)
     assert len(await matches()) == 6
     assert sum(m.ranked for m in await matches()) == 5
+
+
+@pytest.mark.asyncio
+async def test_bulk_sync_yields_to_live_start_and_uses_receipt_time(database, monkeypatch):
+    """A start already waiting for row 1 must run before row 2, with no clock drift."""
+    waiting = asyncio.Event()
+    first = asyncio.Event()
+    events = []
+
+    class MeasuredLock(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                waiting.set()
+            return await super().acquire()
+
+    monkeypatch.setattr(main, "MATCH_WRITE_LOCK", MeasuredLock())
+    original_submit = main._submit_identified_result
+    original_announce = identity.announce
+
+    async def submit_row(*args, **kwargs):
+        events.append("sync")
+        if not first.is_set():
+            first.set()
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+            database[0] += timedelta(seconds=12)
+        return await original_submit(*args, **kwargs)
+
+    async def announce(*args, **kwargs):
+        events.append("start")
+        return await original_announce(*args, **kwargs)
+
+    monkeypatch.setattr(main, "_submit_identified_result", submit_row)
+    monkeypatch.setattr(identity, "announce", announce)
+    received = database[0]
+    cid = uuid4().hex
+    headers = {uid: {"Authorization": "Bearer " + main.make_session_token({"id": uid, "name": uid}, 1)}
+               for uid in ("guest", "other")}
+    rows = [dict(report_version=2, client_id=uuid4().hex, my_side="guest", winner="guest",
+                 played_at=received.timestamp()-36000-i*120, duration_sec=90) for i in range(2)]
+    async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as client:
+        batch = asyncio.create_task(client.post("/matches/sync", headers=headers["other"], json={"matches": rows}))
+        await asyncio.wait_for(first.wait(), timeout=5)
+        start = await client.post("/matches/presence", headers=headers["guest"], json={
+            "client_id": cid, "my_side": "client", "start_age_sec": 12,
+        })
+        replies = (await batch).json()["results"]
+        assert [r["reason"] for r in replies] == ["missing_battle_start"] * 2
+        assert events == ["sync", "start", "sync"]
+        assert start.json()["match_id"]
+        async with db.session() as s:
+            ticket = await s.get(db.BattleTicket, ("guest", cid))
+            assert identity.utc(ticket.started_at) == received - timedelta(seconds=12)
+        result = await client.post("/matches/report", headers=headers["guest"], json={
+            "client_id": cid, "report_version": 2, "winner": "guest", "duration_sec": 24,
+        })
+        assert result.json()["recorded"]
+        assert len(await matches()) == 1
+
+
+@pytest.mark.asyncio
+async def test_old_unconfirmed_reports_count_only_in_personal_statistics(database):
+    endpoint = "/stats/me/unconfirmed"
+    cid = uuid4().hex
+    data = dict(result(database, winner="guest", skew=-38519), host_random=True,
+                client_id=cid, report_version=2, my_side="client", my_char=5, opp_char=0,
+                my_profile="gp", opp_profile="hp")
+    async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as c:
+        assert (await c.get(endpoint)).status_code == 401
+        h = auth_headers("guest")
+        for _ in range(2):
+            reply = await c.post("/matches/sync", headers=h, json={"matches": [data]})
+            assert reply.json()["results"][0]["reason"] == "missing_battle_start"
+        assert (await c.get(endpoint, headers=auth_headers("other"))).json()["reports"] == []
+        page = await c.get(endpoint, headers=h)
+        assert page.headers["Cache-Control"] == "private, no-store"
+        row, = page.json()["reports"]
+        assert (row["status"], row["reason"], row["client_id"]) == ("pending", "missing_battle_start", cid)
+        assert (row["host_char"], row["guest_char"], row["my_side"], row["winner"]) == (20, 5, "client", "guest")
+        assert (row["host_profile"], row["guest_profile"]) == ("hp", "gp")
+        assert (row["host_wins"], row["guest_wins"]) == (1, 2)
+        assert row["received_at"] - row["client_played_at"] == 38519
+        history = (await c.get("/stats/me/matches", headers=h)).json()
+        assert not history["matches"]
+        assert history["user_id"] == page.json()["user_id"] == "guest"
+        assert row["match_id"] is None
+        response = await c.get("/stats/me", headers=h)
+        assert response.headers["Cache-Control"] == "private, no-store"
+        stats = response.json()
+        assert stats["total"]["wins"] == stats["total"]["games"] == 1
+        assert stats["recent"]["30"]["win_rate"] == 1
+        assert stats["by_my_char"][0]["char"] == 5
+        assert stats["by_opp_char"][0]["char"] == 20
+        assert stats["by_opp_profile"][0]["profile"] == "hp"
+        assert stats["ranked"]["total"]["games"] == 0
+        assert (await c.get("/stats/me", headers=auth_headers("other"))).json()["total"]["games"] == 0
+        assert not await matches()
+
+
+@pytest.mark.asyncio
+async def test_private_report_paging_and_payload_allowlist(database):
+    endpoint = "/stats/me/unconfirmed"
+    async with db.session() as s, s.begin():
+        for i in range(5):
+            s.add(db.MatchReport(user_id="guest", client_id=f"{i:032x}", received_at=database[0],
+                                 status="conflict" if i == 0 else "pending", side="guest",
+                                 payload={"my_profile": "gp", "opp_profile": "hp", "my_char": 3, "opp_char": 5,
+                                          "owner_token": "private-secret", "debug": "private-secret"},
+                                 conflict_payload={"host_profile": "private-secret"}))
+    async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as c:
+        h = auth_headers("guest")
+        assert (await c.get(endpoint, headers=h, params={"before": "invalid"})).status_code == 422
+        ids = []
+        params = {"limit": 2}
+        for _ in range(3):
+            page = await c.get(endpoint, headers=h, params=params)
+            assert "private-secret" not in page.text
+            for row in page.json()["reports"]:
+                assert (row["host_profile"], row["guest_profile"], row["host_char"], row["guest_char"]) == ("hp", "gp", 5, 3)
+                assert row["winner"] is None and row["client_played_at"] is None
+                ids.append(int(row["client_id"], 16))
+            params["before"] = page.json()["next_cursor"]
+        assert not params["before"]
+        assert ids == [4, 3, 2, 1, 0]
+        assert row["status"] == "conflict"
+
+
+@pytest.mark.asyncio
+async def test_only_pending_side_shown_until_both_reports_agree(database):
+    ids, mid = await pair(database)
+    database[0] += timedelta(seconds=120)
+    await submit(ids, mid, "guest", result(database))
+    async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as c:
+        async def pending(uid):
+            return (await c.get("/stats/me/unconfirmed", headers=auth_headers(uid))).json()["reports"]
+        assert not await pending("host")
+        assert (await pending("guest"))[0]["match_id"] == mid
+        async def counts(uid):
+            data = (await c.get("/stats/me", headers=auth_headers(uid))).json()
+            return data["total"]["games"], data["ranked"]["total"]["games"]
+        assert await counts("guest") == (1, 0)
+        assert await counts("host") == (0, 0)
+        await submit(ids, mid, "host", result(database))
+        assert await counts("guest") == (1, 1)
+        assert await counts("host") == (1, 1)
+        assert not await pending("guest")
+        assert not await pending("host")
+        assert len(await matches()) == 1
+
+
+@pytest.mark.asyncio
+async def test_independent_v2_writes_and_exclusive_legacy_fallback(database, monkeypatch):
+    monkeypatch.setattr(db, "supports_match_row_locks", lambda: True)
+    monkeypatch.setattr(main, "MATCH_WRITE_LOCK", asyncio.Lock())
+    finished = []
+
+    async def enter(name, *users):
+        async with main._match_write(name, *users):
+            finished.append(name)
+
+    async with main._match_write("sync", "host"):
+        same = asyncio.create_task(enter("same", "guest", "host"))
+        await asyncio.wait_for(enter("independent", "other"), timeout=1)
+        legacy = asyncio.create_task(enter("legacy"))
+        await asyncio.sleep(0)
+        assert finished == ["independent"]
+    await asyncio.wait_for(asyncio.gather(same, legacy), timeout=1)
+    assert finished == ["independent", "same", "legacy"]
+
+    async with main._match_write("legacy"):
+        queued = asyncio.create_task(enter("queued", "other"))
+        await asyncio.sleep(0)
+        assert not queued.done()
+    await asyncio.wait_for(queued, timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_pair_wait_does_not_leak_first_lock(database, monkeypatch):
+    monkeypatch.setattr(db, "supports_match_row_locks", lambda: True)
+    monkeypatch.setattr(main, "MATCH_WRITE_LOCK", asyncio.Lock())
+
+    async def write(*participants):
+        async with main._match_write("presence", *participants):
+            pass
+
+    async with main._match_write("report", "z"):
+        pair = asyncio.create_task(write("z", "a"))
+        await asyncio.sleep(0)
+        assert not pair.done()
+        pair.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pair
+        await asyncio.wait_for(write("a"), timeout=1)
+    await asyncio.wait_for(write(), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_private_conflict_counts_each_players_own_result_once_without_rating(database):
+    ids, mid = await pair(database)
+    database[0] += timedelta(seconds=120)
+    await submit(ids, mid, "host", result(database, winner="host"))
+    await submit(ids, mid, "guest", result(database, winner="guest"))
+    async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as c:
+        for uid in ("host", "guest"):
+            stats = (await c.get("/stats/me", headers=auth_headers(uid))).json()
+            assert stats["total"]["games"] == stats["total"]["wins"] == 1
+            assert stats["ranked"]["total"]["games"] == 0
+            assert stats["by_opp_profile"][0]["profile"] == ("gp" if uid == "host" else "hp")
+        assert not await matches()
+
+
+@pytest.mark.asyncio
+async def test_private_history_includes_older_games_and_deduplicates_by_match_id(database):
+    now = database[0]
+    async with db.session() as s, s.begin():
+        for i in range(1001):
+            s.add(db.Match(id=f"{i:032x}", host_user_id="host", winner="host",
+                           host_char=5, guest_char=1, guest_profile="gp",
+                           played_at=now - timedelta(seconds=i+1)))
+        for i, mid in enumerate((f"{0:032x}", None)):
+            s.add(db.MatchReport(
+                user_id="host", client_id=uuid4().hex, match_id=mid, received_at=now,
+                status="pending", side="host", client_played_at=now,
+                payload=dict(result(database, winner="guest"), host_char=5, guest_char=1)))
+    async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as c:
+        stats = (await c.get("/stats/me", headers=auth_headers("host"))).json()
+        assert stats["total"]["games"] == 1002
+        assert stats["total"]["wins"] == 1001
+        assert stats["recent"]["30"]["wins"] == 29
+        assert stats["by_my_char"][0]["games"] == 1002
+        assert stats["by_opp_profile"][0]["games"] == 1002
+        assert stats["ranked"]["total"]["games"] == 0

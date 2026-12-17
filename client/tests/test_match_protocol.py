@@ -4,7 +4,10 @@ import httpx
 import pytest
 
 from api_client import ApiClient
-from stats_window import compute_summary, aggregate_by_my_char, _result_symbol
+from stats_window import (
+    FilterState, _result_symbol, _sync_label, aggregate_by_my_char, aggregate_by_opp_char,
+    aggregate_by_opp_profile, apply_filter_state, compute_summary,
+)
 
 
 @pytest.mark.asyncio
@@ -64,13 +67,24 @@ async def test_v2_server_without_random_support_cannot_silently_drop_selection()
     assert all(r.method == "GET" for r in requests)
 
 
-def test_pending_and_conflicting_reports_are_not_counted_in_local_stats():
-    base = dict(my_side="host", winner="host", host_char=0, guest_char=5, played_at=1)
-    rows = [{**base, "report_status": status} for status in ("confirmed", "pending", "conflict")]
-    summary = compute_summary(rows)
-    assert summary.total == summary.wins == 1
-    assert aggregate_by_my_char(rows)[0].total == 1
-    assert _result_symbol(rows[1]) == "…" and _result_symbol(rows[2]) == "!"
+def test_personal_stats_include_all_recorded_games_without_changing_ranked_filter():
+    base = dict(my_side="host", host_char=0, guest_char=5, guest_profile="opponent")
+    rows = [
+        dict(base, report_status="confirmed", played_at=1, winner="host", ranked=1),
+        dict(base, report_status="", played_at=2, winner="host", pushed=0),
+        dict(base, report_status="pending", report_reason="missing_battle_start", played_at=3, winner="guest"),
+        dict(base, report_status="conflict", played_at=4, winner="draw"),
+    ]
+    summary = compute_summary(rows, recent_sizes=(2, 3))
+    assert (summary.total, summary.wins, summary.losses, summary.draws) == (4, 2, 1, 1)
+    assert summary.win_rate == pytest.approx(200 / 3)
+    assert summary.recent_rates == {2: 0, 3: 50}
+    for aggregate in (aggregate_by_my_char, aggregate_by_opp_char, aggregate_by_opp_profile):
+        group, = aggregate(rows)
+        assert (group.total, group.wins, group.losses, group.draws) == (4, 2, 1, 1)
+    assert [_result_symbol(row) for row in rows] == ["○", "○", "×", "△"]
+    assert len({_sync_label(row) for row in rows}) == 4
+    assert apply_filter_state(rows, FilterState(ranked_only=True)) == rows[:1]
 
 
 def test_random_statistics_do_not_double_count_resolved_character():
@@ -81,3 +95,20 @@ def test_random_statistics_do_not_double_count_resolved_character():
     assert len(buckets) == 1 and buckets[0].total == 1
     assert _char_label(20) == "Random"
     assert compute_summary(rows).total == 1
+
+
+@pytest.mark.asyncio
+async def test_session_change_during_protocol_check_cannot_reassign_upload():
+    paths = []
+
+    def respond(request):
+        paths.append(request.url.path)
+        api.session_token = "other"
+        return httpx.Response(200, json={"report_version": 2, "random_selection": True})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        api = ApiClient(http, "https://test.invalid")
+        api.session_token = "first"
+        with pytest.raises(httpx.RequestError, match="Session changed"):
+            await api.sync_matches([{"report_version": 2, "client_id": "a"*32}])
+        assert paths == ["/matches/protocol"]

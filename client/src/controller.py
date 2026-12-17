@@ -51,7 +51,8 @@ ActionType = Literal["create", "update", "close", "result", "guest_result"]
 HEARTBEAT_SEC = 5  # サーバー側 TTL (20s) の 1/4
 # 募集検知の安定待ち。誤検知防止のデバウンスだが、長いほど掲載が遅れる
 RECRUIT_STABLE_SEC = 1.0
-GUEST_PRESENCE_INTERVAL_SEC = 20.0  # ゲスト側の対戦中自己申告 (同定+セッション状態受信)
+BATTLE_PRESENCE_INTERVAL_SEC = 20.0
+BATTLE_START_RETRY_SEC = 2.0
 RANKED_SESSION_MAX_GAMES = 5  # 同一相手との連続ランクマ上限 (サーバー側と揃える)
 RELEASES_URL = "https://github.com/stanak/asobby/releases/latest"
 CREATE_RETRY_COOLDOWN_SEC = 10
@@ -74,7 +75,8 @@ REPLAY_MTIME_MARGIN_SEC = 10.0
 
 STATS_SYNC_INITIAL_DELAY_SEC = 10.0
 STATS_SYNC_INTERVAL_SEC = 60.0
-STATS_SYNC_BATCH = 500
+STATS_SYNC_BATCH = 500  # pull page size
+STATS_PUSH_BATCH = 5  # bound work per request when sending a backlog
 STATS_SYNC_DEFER_SEC = 8.0
 
 LOBBY_POLL_INTERVAL_SEC = 15.0
@@ -92,6 +94,20 @@ class PendingRequest:
     req_type: str
     from_name: str
     received_at: float
+
+
+def _match_error(exc: Exception) -> str:
+    """httpx timeouts often have an empty message. Never log query strings or headers."""
+    name = type(exc).__name__
+    if isinstance(exc, httpx.HTTPError):
+        if isinstance(exc, httpx.HTTPStatusError):
+            name += f" HTTP {exc.response.status_code}"
+        try:
+            request = exc.request
+        except RuntimeError:  # Some transport errors have no attached request.
+            return name
+        return f"{name} {request.method} {request.url.path}"
+    return f"{name}: {exc}" if str(exc) else name
 
 
 def _parse_version(v: str) -> tuple[int, ...]:
@@ -236,9 +252,7 @@ class Controller:
         self._last_sent_payload: Optional[dict] = None
         self._create_pending = False
         self._close_pending = False
-        self._result_reported = False
         self._last_ko_fingerprint = ""
-        self._last_ko_played_at = 0.0
         self._round_battle_engaged = False
         self._round_char_ids: tuple[Optional[int], Optional[int]] = (None, None)
         self._random_selection = RandomSelectionTracker()
@@ -279,8 +293,8 @@ class Controller:
         self._battle_identity: BattleIdentity | None = None
         self._last_recorded_battle = ""
         self._battle_identity_profiles = ("", "", "")
-        self._battle_presence_announced = False
-        self._next_guest_presence_ts = 0.0
+        self._last_presence_monotonic: float | None = None
+        self._battle_presence_task: asyncio.Task[None] | None = None
         self._notified_ranked_established = False
         self._notified_ranked_limit = False
         self._replay_pending = False
@@ -752,7 +766,6 @@ class Controller:
         self._last_sent_payload = None
         self._create_pending = False
         self._close_pending = False
-        self._result_reported = False
         self._last_ko_fingerprint = ""
         self._pending_local_match = None
         self._notified_casual_fallback = False
@@ -1271,64 +1284,53 @@ class Controller:
             except asyncio.TimeoutError:
                 pass
 
-    async def _refresh_myip(
-        self,
-        my_ip: str,
-        fetched_at: float,
-        *,
-        force: bool = False,
-    ) -> tuple[str, float]:
-        now = time.time()
-        if (
-            not force
-            and my_ip
-            and (now - fetched_at) < MYIP_REFRESH_INTERVAL_SEC
-        ):
-            return my_ip, fetched_at
-        try:
-            new_ip = await self.api.myip()
-            if new_ip and new_ip != my_ip:
-                if my_ip:
-                    self.log_sink(
-                        "info",
-                        t("log.myip_changed", old=my_ip, new=new_ip),
-                    )
-                my_ip = new_ip
-            elif new_ip:
-                my_ip = new_ip
-            return my_ip, now
-        except Exception as e:
-            self.log_sink("warn", t("log.myip_refresh_failed", error=e))
-            return my_ip, fetched_at
+    async def _refresh_ip_loop(self) -> None:
+        """Keep network stalls out of the 50 ms battle detector."""
+        while not self._stop.is_set():
+            delay = MYIP_REFRESH_INTERVAL_SEC
+            try:
+                new_ip = await self.api.myip()
+                if new_ip and new_ip != self._public_ip:
+                    if self._public_ip:
+                        self.log_sink("info", t("log.myip_changed", old=self._public_ip, new=new_ip))
+                    self._public_ip = new_ip
+            except Exception as e:
+                self.log_sink("warn", t("log.myip_refresh_failed", error=_match_error(e)))
+                delay = 10.0
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
 
     async def detector_loop(self) -> None:
-        my_ip, my_ip_fetched_at = await self._refresh_myip("", 0.0, force=True)
-
-        while not self._stop.is_set():
-            try:
-                my_ip, my_ip_fetched_at = await self._refresh_myip(
-                    my_ip, my_ip_fetched_at
-                )
-                st: DetectionState = read_detection_state()
-                self._track_detect_error(st.detect_error)
-                self._log_detect_snapshot(st)
-                if (
-                    st.alive
-                    and st.exe_path
-                    and not self.tool_mgr.path("soku")
-                ):
-                    self.log_sink("info", f"Soku path auto-set: {st.exe_path}")
-                self._sync_tools_from_detection(st)
-                act = self.on_detect(st, my_ip=my_ip)
-                if self._pending_local_match is not None:
-                    payload = self._pending_local_match
-                    self._pending_local_match = None
-                    await self._record_local_match(payload)
-                if act:
-                    await self._action_q.put(act)
-            except Exception as e:
-                self.log_sink("error", f"Detector loop error: {e}")
-            await asyncio.sleep(DETECT_INTERVAL_SEC)
+        self._public_ip = ""
+        refresh = asyncio.create_task(self._refresh_ip_loop())
+        try:
+            while not self._stop.is_set():
+                try:
+                    st: DetectionState = read_detection_state()
+                    self._track_detect_error(st.detect_error)
+                    self._log_detect_snapshot(st)
+                    if (
+                        st.alive
+                        and st.exe_path
+                        and not self.tool_mgr.path("soku")
+                    ):
+                        self.log_sink("info", f"Soku path auto-set: {st.exe_path}")
+                    self._sync_tools_from_detection(st)
+                    act = self.on_detect(st, my_ip=self._public_ip)
+                    if self._pending_local_match is not None:
+                        payload = self._pending_local_match
+                        self._pending_local_match = None
+                        await self._record_local_match(payload)
+                    if act:
+                        await self._action_q.put(act)
+                except Exception as e:
+                    self.log_sink("error", f"Detector loop error: {e}")
+                await asyncio.sleep(DETECT_INTERVAL_SEC)
+        finally:
+            refresh.cancel()
+            await asyncio.gather(refresh, return_exceptions=True)
 
     async def api_loop(self) -> None:
         while not self._stop.is_set():
@@ -1440,7 +1442,9 @@ class Controller:
                         self._replay_result_reported = True
                         server_id = str(resp.get("match_id") or "")
                         if act.payload.get("client_id") and resp.get("accepted"):
-                            await asyncio.to_thread(self.local_store.accept_report, act.payload["client_id"], server_id or None, resp.get("status", "confirmed"))
+                            await asyncio.to_thread(self.local_store.accept_report, act.payload["client_id"],
+                                                    server_id or None, resp.get("status", "confirmed"),
+                                                    resp.get("reason") or "")
                             if resp.get("status") in ("pending", "conflict"):
                                 self.log_sink("warn", f"Match awaiting confirmation: {resp.get('reason')}")
                         elif resp.get("recorded") and server_id:
@@ -1457,7 +1461,7 @@ class Controller:
                             f"Match result reported: {act.payload['winner']}",
                         )
                     except httpx.HTTPError as e:
-                        self.log_sink("error", f"Result report failed: {e}")
+                        self.log_sink("error", f"Result report failed: {_match_error(e)}")
 
                 elif act.type == "guest_result":
                     try:
@@ -1476,7 +1480,9 @@ class Controller:
                             self._replay_result_reported = True
                         server_id = str(resp.get("match_id") or "")
                         if act.payload.get("client_id") and resp.get("accepted"):
-                            await asyncio.to_thread(self.local_store.accept_report, act.payload["client_id"], server_id or None, resp.get("status", "confirmed"))
+                            await asyncio.to_thread(self.local_store.accept_report, act.payload["client_id"],
+                                                    server_id or None, resp.get("status", "confirmed"),
+                                                    resp.get("reason") or "")
                             if resp.get("status") in ("pending", "conflict"):
                                 self.log_sink("warn", f"Match awaiting confirmation: {resp.get('reason')}")
                         elif server_id:
@@ -1504,7 +1510,7 @@ class Controller:
                     except httpx.HTTPError as e:
                         self.log_sink(
                             "error",
-                            t("log.client_result_failed", error=e),
+                            t("log.client_result_failed", error=_match_error(e)),
                         )
 
             except httpx.HTTPStatusError as e:
@@ -1619,20 +1625,19 @@ class Controller:
         # -----------------
         # 0) KO 確定 -> ローカル戦績 (ホスト/クライアント、ログイン不要)
         # -----------------
-        if is_battle and st.net_side in ("host", "client") and self._battle_identity is None and not _ko_decided(st):
-            if self._stable_for("identity_battle_enter", 0.15, seen=True):
+        is_net_battle = is_battle and st.net_side in ("host", "client")
+        if is_net_battle and not _ko_decided(st):
+            if self._battle_identity is None and self._stable_for("identity_battle_enter", 0.15, seen=True):
                 self._battle_identity = BattleIdentity(time.monotonic())
                 # Bind once per match ID: rollback/KO/next-select samples cannot
                 # rewrite this game's choices or affect its retry payloads.
                 self._battle_random_choices = self._random_selection.battle_choices
                 self._battle_identity_profiles = (st.lprof or "", st.rprof or "", st.net_side)
-                self._result_reported = False
                 self._last_ko_fingerprint = ""
-                self._last_ko_played_at = 0.0
-                if self.is_logged_in():
-                    asyncio.create_task(self._announce_net_battle_presence(
-                        host_profile=st.lprof or "", guest_profile=st.rprof or "",
-                        my_side=st.net_side, identity=self._battle_identity))
+                self._last_presence_monotonic = None
+                self._battle_presence_task = None
+            self._maybe_announce_battle_presence()
+        result_action = None
         host_char, guest_char = _match_char_ids(st)
         if host_char is None:
             host_char = self._round_char_ids[0]
@@ -1660,7 +1665,6 @@ class Controller:
             self._round_battle_engaged = False
             self._round_char_ids = (None, None)
             played_at = time.time()
-            self._last_ko_played_at = played_at
             my_side = "host" if st.net_side == "host" else "client"
             ranked = 0
             match_rank = None
@@ -1690,114 +1694,21 @@ class Controller:
             self._pending_local_match = payload
             self._handle_session_score(payload)
 
-        # -----------------
-        # 0b) KO 確定 -> result (ホスト側のみ。クライアントとして凸った対戦は自分の募集に反映しない)
-        # -----------------
-        if (
-            st.net_side == "host"
-            and self.has_active_post()
-            and not self._result_reported
-            and self._battle_identity is not None
-            and _ko_decided(st)
-            and host_char is not None
-            and guest_char is not None
-            and _ko_recordable(
-                is_battle=is_battle,
-                mode=st.mode,
-                round_battle_engaged=round_battle_engaged,
-            )
-        ):
-            self._result_reported = True
-            played_at = self._last_ko_played_at or time.time()
-            self._last_ko_played_at = played_at
-            return Action("result", {
-                **_ko_result_core(st),
-                "host_char": host_char,
-                "guest_char": guest_char,
-                "host_random": self._battle_random_choices[0],
-                "guest_random": self._battle_random_choices[1],
-                "host_profile": (st.lprof or ""),
-                "guest_profile": (st.rprof or ""),
-                "played_at": played_at,
-                **self._battle_identity.result_fields(time.monotonic()),
-            })
-
-        # クライアント側: ホストが asobby 非導入でも戦績を補完報告する
-        if (
-            st.net_side == "client"
-            and not self._result_reported
-            and self._battle_identity is not None
-            and self.is_logged_in()
-            and _ko_decided(st)
-            and host_char is not None
-            and guest_char is not None
-            and _ko_recordable(
-                is_battle=is_battle,
-                mode=st.mode,
-                round_battle_engaged=round_battle_engaged,
-            )
-        ):
-            self._result_reported = True
-            played_at = self._last_ko_played_at or time.time()
-            self._last_ko_played_at = played_at
-            return Action("guest_result", {
-                **_ko_result_core(st),
-                "host_char": host_char,
-                "guest_char": guest_char,
-                "host_random": self._battle_random_choices[0],
-                "guest_random": self._battle_random_choices[1],
-                "host_profile": (st.lprof or ""),
-                "guest_profile": (st.rprof or ""),
-                "played_at": played_at,
-                **self._battle_identity.result_fields(time.monotonic()),
-            })
+            # Send the exact observation written to SQLite. A second sample
+            # after a rollback or reselect must never change the report.
+            if my_side == "host" and self.has_active_post():
+                result_action = Action("result", payload.copy())
+            elif my_side == "client" and self.is_logged_in():
+                result_action = Action("guest_result", payload.copy())
 
         # -----------------
         # リプレイ収集 (ホスト/クライアント両方)
         # -----------------
-        is_net_battle = is_battle and st.net_side in ("host", "client")
-
         if is_net_battle and self._battle_start_ts == 0.0:
             if self._stable_for("battle_enter", 0.5, seen=True):
                 self._battle_start_ts = now
                 self._replay_result_reported = False
                 self._battle_opponent_asobby = None
-                # 新ラウンド開始時のみ KO 報告フラグをリセットする。
-                # btl_mode!=5 への一瞬の落ち込みでリセットすると二重登録になる。
-                if self.is_logged_in() and not self._battle_presence_announced:
-                    self._battle_presence_announced = True
-                    self._next_guest_presence_ts = now + GUEST_PRESENCE_INTERVAL_SEC
-                    if self._battle_identity and not self._battle_identity.match_id:
-                        self._next_guest_presence_ts = now + 2
-                    asyncio.get_running_loop().create_task(
-                        self._announce_net_battle_presence(
-                            host_profile=(st.lprof or "").strip(),
-                            guest_profile=(st.rprof or "").strip(),
-                            my_side=st.net_side or "",
-                            identity=self._battle_identity,
-                        )
-                    )
-
-        # ゲスト側は対戦中も定期的に自己申告する (プロファイルペアでの同定と
-        # ランクマセッション状態の受信。IP 推論に依存しない同定経路)
-        if (
-            is_net_battle
-            and st.net_side in ("host", "client")
-            and self.is_logged_in()
-            and self._battle_presence_announced
-            and now >= self._next_guest_presence_ts
-        ):
-            self._next_guest_presence_ts = now + GUEST_PRESENCE_INTERVAL_SEC
-            if self._battle_identity and not self._battle_identity.match_id:
-                self._next_guest_presence_ts = now + 2
-            asyncio.get_running_loop().create_task(
-                self._announce_net_battle_presence(
-                    host_profile=(st.lprof or "").strip(),
-                    guest_profile=(st.rprof or "").strip(),
-                    my_side=st.net_side,
-                    identity=self._battle_identity,
-                )
-            )
 
         if (
             is_net_battle
@@ -1824,8 +1735,6 @@ class Controller:
             battle_end_ts = now
             exe_path = st.exe_path
             self._battle_start_ts = 0.0
-            self._battle_presence_announced = False
-            self._next_guest_presence_ts = 0.0
             replay_meta = dict(self._replay_match_meta or {})
             self._replay_match_meta = None
             asyncio.create_task(
@@ -1845,6 +1754,9 @@ class Controller:
                 self._battle_identity = None
             self._stable_for("identity_battle_enter", 0.15, seen=False)
 
+        if result_action is not None:
+            return result_action
+
         # -----------------
         # ホスト検知時の IP:Port + 使用ツール クリップボードコピーは create/update
         # (または投稿停止中のローカルプローブ) で行う。内容が同じなら再コピーしない。
@@ -1863,7 +1775,7 @@ class Controller:
         )
         if not is_recruiting:
             self._notified_paused_recruit = False
-        if recruiting_stable and not paused:
+        if recruiting_stable and not paused and my_ip:
             payload = self._build_payload(
                 addr=self._current_addr(my_ip, st.port),
                 giuroll=st.giuroll,
@@ -2089,7 +2001,7 @@ class Controller:
             self.log_sink("info", "Replay upload skipped: replay saving refused")
             return
         if self._battle_opponent_asobby is False:
-            self.log_sink("info", t("log.replay_opponent_not_asobby"))
+            self.log_sink("info", t("log.replay_opponent_unconfirmed"))
             return
         if not exe_path:
             self.log_sink("info", "Replay upload skipped: exe path unknown")
@@ -2194,7 +2106,7 @@ class Controller:
             if await self._sync_match_by_id(local_id):
                 self._replay_result_reported = True
         except Exception as e:
-            self.log_sink("warn", f"Deferred stats push failed: {e}")
+            self.log_sink("warn", f"Deferred stats push failed: {_match_error(e)} client_id={local_id}")
 
     async def _sync_match_by_id(self, local_id: str) -> bool:
         """1 件のローカル戦績を直ちにサーバーへ送る。"""
@@ -2214,32 +2126,56 @@ class Controller:
             server_id = result.get("server_id")
             sid = str(server_id) if server_id else None
             await asyncio.to_thread(self.local_store.accept_report, local_id, sid,
-                                    "confirmed" if status in ("imported", "duplicate") else status)
+                                    status, result.get("reason") or "")
+            if status in ("pending", "conflict"):
+                self.log_sink("warn", f"Stats push: {status} {local_id} reason={result.get('reason')}")
             if status in ("imported", "duplicate") and sid:
                 linked = True
                 self.log_sink("info", f"Stats push: synced {local_id}")
         return linked
 
-    async def _pull_server_matches(self) -> int:
-        """サーバー側の新着戦績をローカルへ取り込む。"""
-        since = await asyncio.to_thread(self.local_store.max_server_played_at)
+    def _check_stats_session(self, session: str) -> None:
+        if self.api.session_token != session:
+            raise RuntimeError("Session changed during stats sync")
+
+    async def _poll_reports(self, session: str, *, manual: bool) -> int:
         inserted = 0
         pending = await asyncio.to_thread(self.local_store.pending_report_ids)
+        if not manual and len(pending) > 50:
+            # Bound automatic polling even if old reports never confirm.
+            # Rotate by stable key so fresh or disappearing rows cannot starve others.
+            pending.sort()
+            after = getattr(self, "_last_polled_id", "")
+            start = next((i for i, cid in enumerate(pending) if cid > after), 0)
+            pending = (pending[start:] + pending[:start])[:50]
+            self._last_polled_id = pending[-1]
         for offset in range(0, len(pending), 50):
-            response = await self.api.fetch_match_reports(pending[offset:offset + 50])
+            batch = pending[offset:offset + 50]
+            self._check_stats_session(session)
+            response = await self.api.fetch_match_reports(batch)
+            self._check_stats_session(session)
             confirmed = []
             for report in response.get("reports") or []:
+                if report.get("client_id") not in batch:
+                    continue
                 if report.get("match"):
                     confirmed.append(report["match"])
                 else:
                     await asyncio.to_thread(self.local_store.accept_report, report["client_id"],
-                                            report.get("match_id"), report["status"])
+                                            report.get("match_id"), report["status"], report.get("reason") or "")
             if confirmed:
                 inserted += await asyncio.to_thread(self.local_store.merge_server_rows, confirmed)
+        return inserted
+
+    async def _pull_server_matches(self, session: str) -> int:
+        since = await asyncio.to_thread(self.local_store.max_server_played_at)
+        inserted = 0
         while True:
+            self._check_stats_session(session)
             resp = await self.api.fetch_my_matches(
                 since=since, limit=STATS_SYNC_BATCH
             )
+            self._check_stats_session(session)
             rows = resp.get("matches") or []
             if rows:
                 ins = await asyncio.to_thread(
@@ -2318,7 +2254,7 @@ class Controller:
         try:
             await self._sync_stats_impl()
         except Exception as e:
-            self.log_sink("warn", f"Stats sync failed: {e}")
+            self.log_sink("warn", f"Stats sync failed: {_match_error(e)}")
 
     async def sync_stats_now(self) -> None:
         """トレイメニューからの手動同期。結果をトーストで通知する。"""
@@ -2329,54 +2265,84 @@ class Controller:
             self.notify_sink(t("notify.sync_running"))
             return
         try:
-            pulled, pushed = await self._sync_stats_impl()
-            self.notify_sink(t("notify.sync_ok", pulled=pulled, pushed=pushed))
+            pulled, pushed = await self._sync_stats_impl(manual=True)
+            pending = await asyncio.to_thread(self.local_store.pending_report_ids)
+            self.notify_sink(t("notify.sync_ok", pulled=pulled, pushed=pushed, pending=len(pending)))
         except Exception as e:
-            self.log_sink("warn", f"Stats sync failed: {e}")
+            self.log_sink("warn", f"Stats sync failed: {_match_error(e)}")
             self.notify_sink(t("notify.sync_failed"))
 
-    async def _sync_stats_impl(self) -> tuple[int, int]:
-        """サーバー戦績との双方向同期。(取得件数, 送信件数) を返す。"""
+    async def _push_unsent(self, session: str) -> int:
+        pushed = 0
+        unpushed = await asyncio.to_thread(self.local_store.fetch_unpushed, STATS_SYNC_DEFER_SEC)
+        for offset in range(0, len(unpushed), STATS_PUSH_BATCH):
+            self._check_stats_session(session)
+            batch = unpushed[offset:offset + STATS_PUSH_BATCH]
+            expected = {r["id"] for r in batch}
+            resp = await self.api.sync_matches([self._sync_payload_from_row(r) for r in batch])
+            self._check_stats_session(session)
+            for result in resp.get("results") or []:
+                client_id = str(result.get("client_id", ""))
+                server_id = result.get("server_id")
+                status = result.get("status", "")
+                if client_id not in expected or not status:
+                    continue
+                expected.remove(client_id)
+                sid = str(server_id) if server_id else None
+                await asyncio.to_thread(self.local_store.accept_report, client_id, sid,
+                                        status, result.get("reason") or "")
+                if status == "imported":
+                    pushed += 1
+                    self.log_sink("info", f"Stats push: imported {client_id}")
+                elif status in ("pending", "conflict"):
+                    self.log_sink("warn", f"Stats push: {status} {client_id} reason={result.get('reason')}")
+            if expected:
+                raise RuntimeError(f"Missing sync acknowledgements for {len(expected)} matches")
+        return pushed
+
+    async def _sync_stats_impl(self, *, manual: bool = False) -> tuple[int, int]:
+        """Independent delivery, confirmation and canonical-history refresh."""
         if self._stats_sync_running:
             return (0, 0)
         self._stats_sync_running = True
-        pulled = 0
-        pushed = 0
+        session = self.api.session_token
         try:
-            pulled += await self._pull_server_matches()
-
-            while True:
-                unpushed = await asyncio.to_thread(
-                    self.local_store.fetch_unpushed, STATS_SYNC_DEFER_SEC
-                )
-                if not unpushed:
-                    break
-                batch = unpushed[:STATS_SYNC_BATCH]
-                payload = [
-                    self._sync_payload_from_row(r) for r in batch
-                ]
-                resp = await self.api.sync_matches(payload)
-                for result in resp.get("results") or []:
-                    client_id = str(result.get("client_id", ""))
-                    server_id = result.get("server_id")
-                    status = result.get("status", "")
-                    if not client_id:
-                        continue
-                    sid = str(server_id) if server_id else None
-                    await asyncio.to_thread(self.local_store.accept_report, client_id, sid,
-                                            "confirmed" if status in ("imported", "duplicate") else status)
-                    if status == "imported":
-                        pushed += 1
-                        self.log_sink("info", f"Stats push: imported {client_id}")
-                if len(unpushed) <= STATS_SYNC_BATCH:
-                    break
+            # A timeout on GET must not block a POST, or vice versa. Finish
+            # all three phases before reporting partial failure to the user.
+            pushed, polled, pulled = await asyncio.gather(
+                self._push_unsent(session), self._poll_reports(session, manual=manual),
+                self._pull_server_matches(session), return_exceptions=True,
+            )
+            for outcome in (pushed, polled, pulled):
+                if isinstance(outcome, BaseException):
+                    raise outcome
+            return (polled + pulled, pushed)
         finally:
             self._stats_sync_running = False
-        return (pulled, pushed)
 
     # -----------------
     # result / error handling
     # -----------------
+    def _maybe_announce_battle_presence(self) -> None:
+        """試合ごとに開始を再送し、ID 取得後は定期的に同定・ランク状態を更新する。"""
+        identity = self._battle_identity
+        if identity is None or identity.duration_sec is not None or not self.is_logged_in():
+            return
+        if self._battle_presence_task is not None and not self._battle_presence_task.done():
+            return
+        now = time.monotonic()
+        # A first start older than 30s is refused. Keep low-frequency
+        # heartbeats for an existing ticket whose response may have been lost.
+        retry_start = not identity.match_id and now - identity.started_monotonic <= 30
+        interval = BATTLE_START_RETRY_SEC if retry_start else BATTLE_PRESENCE_INTERVAL_SEC
+        if self._last_presence_monotonic is not None and now - self._last_presence_monotonic < interval:
+            return
+        self._last_presence_monotonic = now
+        host_profile, guest_profile, side = self._battle_identity_profiles
+        self._battle_presence_task = asyncio.create_task(self._announce_net_battle_presence(
+            host_profile=host_profile, guest_profile=guest_profile, my_side=side, identity=identity,
+        ))
+
     async def _announce_net_battle_presence(
         self,
         host_profile: str = "",
@@ -2396,7 +2362,8 @@ class Controller:
                 start_age_sec=min(7200, max(0, time.monotonic() - identity.started_monotonic)) if identity else 0,
             )
         except Exception as e:
-            self.log_sink("debug", f"Net battle presence failed: {e}")
+            self.log_sink("debug", f"Net battle presence failed: {_match_error(e)} "
+                          f"client_id={identity.client_id if identity else '-'} ended={ended}")
             return
         if isinstance(resp, dict):
             if identity is not None and resp.get("match_id"):

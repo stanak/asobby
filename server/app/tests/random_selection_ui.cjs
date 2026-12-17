@@ -25,7 +25,8 @@ const { chromium } = require(process.argv[2] || "playwright");
       }
       if (url.pathname === "/stats/me") return json({user:{id:"test",name:"Test",rank:"ph"},ranked:{rank:"ph",rating:100,
         char_ratings:Array.from({length:21},(_,char)=>({char,rating:char===20?120:100}))}});
-      if (url.pathname === "/stats/me/matches") return json({matches:[match],total:1});
+      if (url.pathname === "/stats/me/matches") return json({user_id:"test",matches:[match],total:1});
+      if (url.pathname === "/stats/me/unconfirmed") return json({user_id:"test",reports:[],next_cursor:null});
       if (url.pathname === "/replays/search") {
         searches.push(url.searchParams);
         return json({ok:true,replays:[match],total:1});

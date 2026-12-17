@@ -16,7 +16,7 @@
   gtag('js', new Date());
   gtag('config', 'G-RJSLH3FRBR');
 </script>
-<script src="/static/i18n.js?v=rank-settings-1"></script>
+<script src="/static/i18n.js?v=personal-history-1"></script>
 <script src="/static/client-update.js"></script>
 <script src="/static/favicon-notify.js"></script>
 <script src="/static/favicon-badge.js"></script>
@@ -321,6 +321,55 @@
   #gate a:hover { text-decoration: underline; }
   #loading { text-align: center; padding: 60px; color: var(--muted); }
   .history-scroll { overflow-x: auto; }
+  #unconfirmed-panel summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+  #unconfirmed-panel summary span + span { margin-left: 8px; }
+  #unconfirmed-panel p, #unconfirmed-panel small, #unconfirmed-panel .note {
+    font-size: 13px;
+    font-weight: 400;
+    color: #a7b3c1;
+  }
+  #unconfirmed-panel p { margin: 10px 0; line-height: 1.5; }
+  #unconfirmed-panel small { display: block; margin-top: 4px; }
+  #unconfirmed-panel .history-scroll { max-height: 420px; }
+  #unconfirmed-panel .reason {
+    min-width: 14em;
+    max-width: 24em;
+    white-space: normal;
+  }
+  #unconfirmed-panel .opponent {
+    max-width: 14em;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  #history-rows small {
+    display: block;
+    margin-top: 2px;
+    color: var(--accent);
+    font-size: 12px;
+  }
+  #unconfirmed-panel .conflict, #history-rows small.conflict { color: var(--err); }
+  @media (max-width: 840px) {
+    #unconfirmed-panel thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+    #unconfirmed-panel :is(table, tbody) { display: block; }
+    #unconfirmed-rows tr {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      padding: 12px 0;
+      gap: 8px;
+      border-top: 1px solid var(--border);
+    }
+    #unconfirmed-rows td { border: 0; padding: 0; white-space: normal; overflow-wrap: anywhere; }
+    #unconfirmed-rows td:is(:nth-child(1), :nth-child(2), :nth-child(5)) { grid-column: 1 / -1; }
+    #unconfirmed-panel td:is(.reason, .opponent) { min-width: 0; max-width: none; }
+    #unconfirmed-rows td:not(:nth-child(2))::before {
+      display: block;
+      content: attr(data-label);
+      font-size: 12px;
+      font-weight: 400;
+      color: #a7b3c1;
+      margin-bottom: 2px;
+    }
+  }
   .sync-bar {
     display: flex;
     align-items: center;
@@ -365,6 +414,29 @@
       <span id="resync-status"></span>
     </div>
     <div class="panel" id="overview"></div>
+    <details class="panel" id="unconfirmed-panel">
+      <summary>
+        <span data-i18n="stats.unconfirmed">未確定の対戦報告</span>
+        <span class="note" data-i18n="stats.private">本人のみ</span>
+        <span class="note" id="unconfirmed-status" role="status"></span>
+      </summary>
+      <p data-i18n="stats.unconfirmedHint">勝敗が記録された報告は個人戦績に含めています。ランクマや公開統計には確定した試合だけを使います。日時は日本時間です。</p>
+      <div class="history-scroll" id="unconfirmed-list" hidden>
+        <table>
+          <thead><tr>
+            <th data-i18n="stats.reportedTime">対戦終了（端末の申告）</th>
+            <th data-i18n="stats.reportStatus">状態と理由</th>
+            <th data-i18n="stats.colMyChar">自キャラ</th>
+            <th data-i18n="stats.colOppChar">相手キャラ</th>
+            <th data-i18n="stats.colOppProfile">相手プロファイル</th>
+            <th data-i18n="stats.colResult">勝敗</th>
+            <th data-i18n="stats.reportScore">ホスト – ゲスト</th>
+          </tr></thead>
+          <tbody id="unconfirmed-rows"></tbody>
+        </table>
+      </div>
+      <button type="button" class="btn-more" id="unconfirmed-more" hidden></button>
+    </details>
     <div class="panel" id="ranked-panel">
       <h2 data-i18n="stats.ranked">ランクマ</h2>
       <div id="ranked-summary"></div>
@@ -458,6 +530,7 @@
           <tbody id="history-rows"></tbody>
         </table>
       </div>
+      <button type="button" class="btn-more" id="history-more" hidden data-i18n="common.more">もっと見る</button>
     </div>
     <div class="panel" id="import-panel">
       <h2 data-i18n="stats.importTitle">天則観インポート</h2>
@@ -488,12 +561,12 @@ const RANK_LABEL = {
 const MATCH_LIMIT = 5000;
 const PROFILE_TOP = 30;
 const HISTORY_LIMIT = 100;
-const CACHE_VERSION = 2;
+const CACHE_VERSION = 3;  // Confirmed rows with client IDs for deduplication.
 
 let allMatches = [];
 let statsData = null;
 let profileShowAll = false;
-let lastKnownTotal = null;
+let refreshNumber = 0;
 
 const filter = {
   myChar: null,
@@ -584,6 +657,7 @@ function buildMyCharFacetRows(matches) {
       rating: ratings.has(char) ? ratings.get(char) : null,
     });
   }
+  if (byChar.has(-1)) rows.push(byChar.get(-1));
   return rows;
 }
 
@@ -594,7 +668,7 @@ function setPhRatingColumnVisible(visible) {
 }
 
 function charName(id) {
-  return CHAR_NAME[id] || `CHAR_${id}`;
+  return CHAR_NAME[id] || "—";
 }
 
 function pct(rate) {
@@ -602,11 +676,11 @@ function pct(rate) {
 }
 
 function myChar(m) {
-  return m.my_side === "host" ? m.host_char : m.guest_char;
+  return (m.my_side === "host" ? m.host_char : m.guest_char) ?? -1;
 }
 
 function oppChar(m) {
-  return m.my_side === "host" ? m.guest_char : m.host_char;
+  return (m.my_side === "host" ? m.guest_char : m.host_char) ?? -1;
 }
 
 function oppProfile(m) {
@@ -619,7 +693,7 @@ function matchWon(m) {
 }
 
 function matchLost(m) {
-  return m.winner !== "draw" && !matchWon(m);
+  return (m.winner === "host" || m.winner === "guest") && !matchWon(m);
 }
 
 function winRateClass(rate) {
@@ -641,7 +715,7 @@ function computeBucket(matches) {
   for (const m of matches) {
     if (m.winner === "draw") draws++;
     else if (matchWon(m)) wins++;
-    else losses++;
+    else if (matchLost(m)) losses++;
   }
   const decisive = wins + losses;
   return {
@@ -737,7 +811,7 @@ function groupByChar(matches, pickChar) {
     row.games++;
     if (m.winner === "draw") row.draws++;
     else if (matchWon(m)) row.wins++;
-    else row.losses++;
+    else if (matchLost(m)) row.losses++;
   }
   const rows = [];
   for (const row of map.values()) {
@@ -763,7 +837,7 @@ function groupByProfile(matches) {
     row.games++;
     if (m.winner === "draw") row.draws++;
     else if (matchWon(m)) row.wins++;
-    else row.losses++;
+    else if (matchLost(m)) row.losses++;
   }
   const rows = [];
   for (const row of map.values()) {
@@ -843,7 +917,7 @@ function recentWinRates(matches, counts) {
     const bucket = computeBucket(subset);
     out[n] = {
       games: bucket.games,
-      wins: bucket.wins,
+      decisive: bucket.wins + bucket.losses,
       winRate: bucket.winRate,
     };
   }
@@ -866,7 +940,8 @@ function formatSetScore(m) {
 }
 
 function resultSymbol(m) {
-  if (m.winner === "draw") return { text: "?", cls: "result-unknown" };
+  if (m.winner === "draw") return { text: t("stats.draw"), cls: "result-unknown" };
+  if (m.winner !== "host" && m.winner !== "guest") return { text: "—", cls: "result-unknown" };
   return matchWon(m)
     ? { text: t("common.resultWin"), cls: "result-win" }
     : { text: t("common.resultLoss"), cls: "result-loss" };
@@ -1073,7 +1148,7 @@ function renderSummary() {
     const r = recent[n];
     const span = document.createElement("span");
     const strong = document.createElement("strong");
-    strong.textContent = r.games > 0 ? pct(r.winRate) : "-";
+    strong.textContent = r.decisive > 0 ? pct(r.winRate) : "-";
     span.appendChild(document.createTextNode(t("stats.summaryRecent", { n })));
     span.appendChild(strong);
     if (r.games < n) {
@@ -1168,17 +1243,31 @@ async function downloadReplayBlob(matchId, linkEl) {
   }
 }
 
-function renderHistory() {
+function reportReason(report) {
+  const key = "stats.reason." + report.reason;
+  const text = t(key);
+  return text === key ? t("stats.reason.unknown") : text;
+}
+
+function renderHistory(limit = HISTORY_LIMIT) {
   const tbody = document.getElementById("history-rows");
-  const filtered = applyFilter(allMatches, null)
-    .slice()
-    .sort((a, b) => b.played_at - a.played_at)
-    .slice(0, HISTORY_LIMIT);
+  const filtered = applyFilter(allMatches, null).sort((a, b) => b.played_at - a.played_at);
+  const more = document.getElementById("history-more");
+  more.hidden = filtered.length <= limit;
+  more.onclick = () => renderHistory(limit + HISTORY_LIMIT);
 
   const frag = document.createDocumentFragment();
-  for (const m of filtered) {
+  for (const m of filtered.slice(0, limit)) {
     const tr = document.createElement("tr");
-    appendTextCell(tr, formatJst(m.played_at));
+    const date = formatJst(m.played_at);
+    appendTextCell(tr, m.personal && !m.client_played_at ? t("stats.receivedTime", { time: date }) : date);
+    if (m.personal) {
+      const badge = document.createElement("small");
+      badge.className = m.status;
+      badge.textContent = t(m.status === "conflict" ? "stats.conflict" : "stats.pending");
+      badge.title = reportReason(m);
+      tr.lastChild.appendChild(badge);
+    }
     appendTextCell(tr, charName(myChar(m)));
     appendTextCell(tr, charName(oppChar(m)));
     appendTextCell(tr, oppProfile(m) || noneLabel());
@@ -1216,6 +1305,57 @@ function renderHistory() {
     frag.appendChild(tr);
   }
   tbody.replaceChildren(frag);
+}
+
+function unconfirmedRow(report) {
+  const tr = document.createElement("tr");
+  appendTextCell(tr, report.client_played_at ? formatJst(report.client_played_at) : "—");
+  const received = document.createElement("small");
+  received.textContent = t("stats.receivedTime", { time: formatJst(report.received_at) });
+  tr.lastChild.appendChild(received);
+
+  const conflict = report.status === "conflict";
+  appendTextCell(tr, t(conflict ? "stats.conflict" : "stats.pending"), conflict ? "reason conflict" : "reason");
+  const reason = document.createElement("small");
+  reason.textContent = reportReason(report);
+  tr.lastChild.appendChild(reason);
+
+  appendTextCell(tr, charName(myChar(report)));
+  appendTextCell(tr, charName(oppChar(report)));
+  appendTextCell(tr, oppProfile(report) || "—", "opponent");
+  const result = resultSymbol(report);
+  appendTextCell(tr, result.text, result.cls);
+  appendTextCell(tr, formatSetScore(report));
+  const headings = document.querySelectorAll("#unconfirmed-list th");
+  Array.from(tr.cells).forEach((cell, i) => { cell.dataset.label = headings[i].textContent; });
+  return tr;
+}
+
+function renderUnconfirmed(reports) {
+  const status = document.getElementById("unconfirmed-status");
+  const list = document.getElementById("unconfirmed-list");
+  const rows = document.getElementById("unconfirmed-rows");
+  const more = document.getElementById("unconfirmed-more");
+  rows.replaceChildren();
+  list.hidden = !reports?.length;
+  status.classList.toggle("conflict", !reports);
+  if (!reports) {
+    status.textContent = t("stats.reportsUnavailable");
+    more.hidden = false;
+    more.textContent = t("stats.retry");
+    more.onclick = () => document.getElementById("resync-btn").click();
+    return;
+  }
+  status.textContent = reports.length ? t("stats.reportCount", { count: reports.length }) : t("common.noData");
+  // Paginate the detail view only. All reports are already in personal stats.
+  const showMore = () => {
+    const offset = rows.childElementCount;
+    rows.append(...reports.slice(offset, offset + 50).map(unconfirmedRow));
+    more.hidden = rows.childElementCount >= reports.length;
+  };
+  more.textContent = t("common.more");
+  more.onclick = showMore;
+  showMore();
 }
 
 function renderOverview() {
@@ -1345,80 +1485,131 @@ function setupProfileMore() {
   });
 }
 
-function cacheKey() {
-  return `asobby_matches_v${CACHE_VERSION}_${statsData.user.id}`;
+class SessionChanged extends Error {}
+
+async function fetchPersonal(url, userId) {
+  const res = await fetch(url, { credentials: "same-origin", cache: "no-store" });
+  if (res.status === 401 || res.status === 403) throw new SessionChanged();
+  if (!res.ok) throw new Error("Stats unavailable");
+  const data = await res.json();
+  const owner = data.user_id ?? data.user?.id;
+  if (!owner || (userId && userId !== owner)) throw new SessionChanged();
+  return data;
 }
 
-function readCache() {
-  try {
-    const raw = localStorage.getItem(cacheKey());
-    if (!raw) return null;
-    const data = JSON.parse(raw);
-    return Array.isArray(data) ? data : null;
-  } catch (_) {
-    return null;
-  }
-}
-
-function writeCache(rows) {
-  try {
-    localStorage.setItem(cacheKey(), JSON.stringify(rows));
-  } catch (_) {
-    // 容量超過等。キャッシュなしでも動作に支障はない
-    try { localStorage.removeItem(cacheKey()); } catch (_) {}
-  }
-}
-
-async function fetchMatchesSince(since) {
-  const out = [];
+async function fetchUnconfirmed(userId) {
+  const reports = [];
+  const query = new URLSearchParams({ limit: "100" });
+  const cursors = new Set();
   while (true) {
-    const res = await fetch(
-      `/stats/me/matches?since=${since}&limit=${MATCH_LIMIT}`,
-      { credentials: "same-origin" },
-    );
-    if (!res.ok) throw new Error("matches fetch failed");
-    const data = await res.json();
-    if (typeof data.total === "number") lastKnownTotal = data.total;
-    const batch = data.matches || [];
-    if (!batch.length) break;
-    for (const m of batch) {
-      out.push(m);
-      if (m.played_at > since) since = m.played_at;
-    }
-    if (batch.length < MATCH_LIMIT) break;
+    const page = await fetchPersonal("/stats/me/unconfirmed?" + query, userId);
+    reports.push(...page.reports);
+    if (!page.next_cursor) return reports;
+    if (cursors.has(page.next_cursor)) throw new Error("Repeated report cursor");
+    cursors.add(page.next_cursor);
+    query.set("before", page.next_cursor);
   }
-  return out;
 }
 
-async function loadAllMatches(forceFull) {
-  const cached = forceFull ? null : readCache();
+function readCache(key) {
+  try {
+    const data = JSON.parse(localStorage.getItem(key));
+    return Array.isArray(data) ? data : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+// Personal observations are never written to localStorage or used as a sync cursor.
+async function loadConfirmed(userId, forceFull) {
+  const key = `asobby_matches_v${CACHE_VERSION}_${userId}`;
   const map = new Map();
-  let since = 0;
-  if (cached) {
-    for (const m of cached) {
+  let since = 0, total;
+  if (!forceFull) {
+    for (const m of readCache(key)) {
+      if (!m?.id || m.personal) continue;
       map.set(m.id, m);
       if (m.played_at > since) since = m.played_at;
     }
   }
-  const fresh = await fetchMatchesSince(since);
-  for (const m of fresh) map.set(m.id, m);
-  const rows = Array.from(map.values());
-  // サーバー総数と食い違う場合 (過去日時のインポートや同期でキャッシュに穴) は全再取得
-  if (!forceFull && lastKnownTotal !== null && rows.length !== lastKnownTotal) {
-    return loadAllMatches(true);
+  while (true) {
+    const page = await fetchPersonal(`/stats/me/matches?since=${since}&limit=${MATCH_LIMIT}`, userId);
+    total = page.total;
+    const previous = since;
+    for (const m of page.matches) {
+      map.set(m.id, m);
+      if (m.played_at > since) since = m.played_at;
+    }
+    if (page.matches.length < MATCH_LIMIT) break;
+    if (previous === since) throw new Error("Repeated match page");
   }
-  writeCache(rows);
+  // 過去の対戦が後から確定すると、最新日時だけでは取得できない。
+  if (!forceFull && typeof total === "number" && map.size !== total) {
+    return loadConfirmed(userId, true);
+  }
+  const rows = Array.from(map.values());
+  try {
+    localStorage.setItem(key, JSON.stringify(rows));
+  } catch (_) {
+    try { localStorage.removeItem(key); } catch (_) {}
+  }
+  return rows;
+}
+
+function personalOnly(confirmed, reports) {
+  const clients = new Set(confirmed.map(m => m.client_id).filter(Boolean));
+  const matches = new Set(confirmed.map(m => m.id));
+  const rows = [];
+  for (const report of reports) {
+    if (!["pending", "conflict"].includes(report.status)) continue;
+    if (clients.has(report.client_id) || (report.match_id && matches.has(report.match_id))) continue;
+    clients.add(report.client_id);
+    if (report.match_id && report.winner) matches.add(report.match_id);
+    rows.push({
+      ...report, personal: true, ranked: false, has_replay: false,
+      played_at: report.client_played_at ?? report.received_at,
+    });
+  }
   return rows;
 }
 
 async function reloadData(forceFull) {
-  allMatches = await loadAllMatches(forceFull);
-  const statsRes = await fetch("/stats/me", { credentials: "same-origin" });
-  if (!statsRes.ok) throw new Error("stats fetch failed");
-  statsData = await statsRes.json();
-  renderOverview();
-  renderRanked();
-  renderAll();
+  const current = ++refreshNumber;
+  try {
+    const data = await fetchPersonal("/stats/me", statsData?.user.id);
+    const userId = data.user.id;
+    // Read observations first. A report confirmed during pagination is then
+    // covered by the canonical request, which takes precedence on both IDs.
+    let reports;
+    try {
+      reports = await fetchUnconfirmed(userId);
+    } catch (error) {
+      if (error instanceof SessionChanged) throw error;
+      reports = null;
+    }
+    const confirmed = await loadConfirmed(userId, forceFull);
+    if (current !== refreshNumber) return false;
+    const extra = reports && personalOnly(confirmed, reports);
+    statsData = data;
+    // Incomplete legacy reports remain visible for diagnosis only.
+    allMatches = extra ? confirmed.concat(extra.filter(row => row.winner)) : confirmed;
+    renderOverview();
+    renderUnconfirmed(extra);
+    renderRanked();
+    renderAll();
+    return reports !== null;
+  } catch (error) {
+    if (error instanceof SessionChanged && current === refreshNumber) {
+      statsData = null;
+      allMatches = [];
+      const content = document.getElementById("content");
+      content.hidden = true;
+      content.replaceChildren();
+      document.getElementById("loading").hidden = true;
+      document.getElementById("gate").hidden = false;
+    }
+    throw error;
+  }
 }
 
 function setupResync() {
@@ -1432,8 +1623,8 @@ function setupResync() {
     statusEl.textContent = t("stats.resyncing");
     try {
       // キャッシュを破棄してサーバーDBから全件取り直す
-      await reloadData(true);
-      statusEl.textContent = t("stats.resyncDone", {
+      const complete = await reloadData(true);
+      statusEl.textContent = t(complete ? "stats.resyncDone" : "stats.reportsUnavailable", {
         n: allMatches.length,
         time: new Date().toLocaleTimeString(localeTag()),
       });
@@ -1527,30 +1718,14 @@ function setupDateRangeFilter() {
 
 async function init() {
   const loading = document.getElementById("loading");
-  const gate = document.getElementById("gate");
-  const content = document.getElementById("content");
   try {
-    const probe = await fetch("/stats/me", { credentials: "same-origin" });
-    if (probe.status === 401) {
-      loading.hidden = true;
-      gate.hidden = false;
-      return;
-    }
-    if (!probe.ok) {
-      loading.textContent = t("common.loadFailed");
-      return;
-    }
-    statsData = await probe.json();
     loading.textContent = t("stats.loadingMatches");
-    allMatches = await loadAllMatches();
+    await reloadData(false);
     loading.hidden = true;
-    content.hidden = false;
-    renderOverview();
-    renderRanked();
+    document.getElementById("content").hidden = false;
     setupFacetDelegation();
     setupProfileMore();
     setupDateRangeFilter();
-    renderAll();
     setupResync();
     setupTskImport();
   } catch (_) {
