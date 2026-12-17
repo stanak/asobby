@@ -5590,8 +5590,10 @@ def check_hostable_consecutive(
             if consecutive >= needed_consecutive:
                 return True
 
-            if i != attempts - 1:
-                time.sleep(interval_sec)
+            remaining = attempts - i - 1
+            if consecutive + remaining < needed_consecutive:
+                return False
+            time.sleep(interval_sec)
 
     return False
 

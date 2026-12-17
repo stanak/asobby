@@ -51,6 +51,7 @@ ActionType = Literal["create", "update", "close", "result", "guest_result"]
 HEARTBEAT_SEC = 5  # サーバー側 TTL (20s) の 1/4
 # 募集検知の安定待ち。誤検知防止のデバウンスだが、長いほど掲載が遅れる
 RECRUIT_STABLE_SEC = 1.0
+CREATE_RECRUIT_STABLE_SEC = 0.4
 BATTLE_PRESENCE_INTERVAL_SEC = 20.0
 BATTLE_START_RETRY_SEC = 2.0
 RANKED_SESSION_MAX_GAMES = 5  # 同一相手との連続ランクマ上限 (サーバー側と揃える)
@@ -1770,8 +1771,11 @@ class Controller:
         # 1) recruiting -> create / update
         # -----------------
         # 一時停止中もカウンタは更新する (再開時にホスト継続中なら即投稿される)
+        stable_sec = RECRUIT_STABLE_SEC
+        if not paused and not self.has_active_post() and self.is_logged_in():
+            stable_sec = CREATE_RECRUIT_STABLE_SEC
         recruiting_stable = self._stable_for(
-            "recruiting", RECRUIT_STABLE_SEC, seen=is_recruiting
+            "recruiting", stable_sec, seen=is_recruiting
         )
         if not is_recruiting:
             self._notified_paused_recruit = False
