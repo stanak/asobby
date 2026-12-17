@@ -1,0 +1,54 @@
+name: Deploy asobby v0.8.10
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  deploy:
+    if: github.repository == 'stanak/asobby' && github.event.before == '6b9e4ef9dc141be3ba144e7bcda11563c0ab5d32' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the tested source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 0f742abcd6946c1cd9c457e00b90b2d77c933fa3
+          persist-credentials: false
+      - name: Install verified flyctl
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 2 -o flyctl.tar.gz https://github.com/superfly/flyctl/releases/download/v0.5.36/flyctl_0.5.36_Linux_x86_64.tar.gz
+          echo '47122bb40fedd1411c38f07d71859664299821609059489a31d8a63ef2871766  flyctl.tar.gz' | sha256sum --check -
+          tar -xzf flyctl.tar.gz flyctl
+      - name: Update the existing asobby app if configured
+        id: deploy
+        working-directory: server/app
+        shell: bash
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$FLY_API_TOKEN" ]]; then
+            echo "::notice::Use the existing WSL deployment environment."
+            exit 0
+          fi
+          "$RUNNER_TEMP/flyctl" status --app asobby >/dev/null
+          "$RUNNER_TEMP/flyctl" deploy --app asobby --ha=false --remote-only
+          echo 'deployed=true' >> "$GITHUB_OUTPUT"
+      - name: Check the production stats page and login gate
+        if: steps.deploy.outputs.deployed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in {1..8}; do
+            if curl -fsS https://asobby.com/stats -o "$RUNNER_TEMP/stats.html" &&
+              grep -q 'personal-history-1' "$RUNNER_TEMP/stats.html" &&
+              [[ "$(curl -sS -o /dev/null -w '%{http_code}' https://asobby.com/stats/me/unconfirmed)" == 401 ]]; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1

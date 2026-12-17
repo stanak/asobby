@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build-and-release:
-    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || (github.ref == 'refs/heads/main' && github.event.before == '0f742abcd6946c1cd9c457e00b90b2d77c933fa3')
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || (github.ref == 'refs/heads/main' && github.event.before == '6b9e4ef9dc141be3ba144e7bcda11563c0ab5d32')
     runs-on: windows-latest
 
     steps:
@@ -73,7 +73,9 @@ jobs:
           # Publish the tested source commit once. Do not replace a release or tag.
           if ($env:GITHUB_EVENT_NAME -eq "push" -and $env:GITHUB_REF -eq "refs/heads/main") {
             if ($tag -ne "v0.8.10") { throw "Unexpected client version" }
-            gh release create v0.8.10 $asset --target 0f742abcd6946c1cd9c457e00b90b2d77c933fa3 --title "asobby client v0.8.10" --notes-file client/RELEASE_NOTES_v0.8.10.md
+            $head = gh api repos/stanak/asobby/branches/main --jq '.commit.sha'
+            if ($LASTEXITCODE -ne 0 -or $head -ne $env:GITHUB_SHA) { throw "Release source changed" }
+            gh release create v0.8.10 $asset --title "asobby client v0.8.10" --notes-file client/RELEASE_NOTES_v0.8.10.md
             exit $LASTEXITCODE
           }
           gh release view $tag 2>$null
